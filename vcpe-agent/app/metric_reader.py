@@ -1,6 +1,7 @@
 #!/usr/bin/env python3                                     
 import os                                                   
-import logging                                             
+import logging
+import math
 from datetime import timezone                                                                   # compare metric timestamp with current UTC time
 from influxdb_client import InfluxDBClient                                                      # InfluxDB 2.x Python client
 
@@ -24,7 +25,8 @@ class MetricReader:
             "jitter_ms": None,                                                        
             "loss_percent": None,                                                    
             "bandwidth_kbps": None,                                         
-            "timestamp": None,                                                                                                                
+            "timestamp": None,    
+            "metric_timestamps": {},                              # Individual metric timestamps
             "source": "influxdb",                                                     
             "reason": reason}
 
@@ -37,11 +39,6 @@ class MetricReader:
 
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=timezone.utc)
-
-        now = datetime.now(timezone.utc)                                                            # get current time in UTC
-
-        age_sec = (now - timestamp).total_seconds()                                     
-        stale = age_sec > self.stale_after_sec                                                      # decide whether metric is stale
 
         return {                                                                                    # return latest values from InfluxDB
             "latency_ms": values.get("latency_ms"),                                     
