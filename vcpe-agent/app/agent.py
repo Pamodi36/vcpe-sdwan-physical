@@ -2812,8 +2812,10 @@ class Agent:
                     satisfied += 1                                                                          # Candidate passes this SLO   
                     quality_margins.append((threshold - measured) / threshold if threshold > 0 else 0.0)    # Positive margin: larger means better
                 else:
-                    violation = (if threshold > 0: violation = (measured - threshold) / threshold
-                                else:  violation = (measured - threshold) / 1.0)                          # Normalize amount above maximum
+                    if threshold > 0:
+                        violation = (measured - threshold) / threshold
+                    else:
+                        violation = (measured - threshold) / 1.0
                     
                     violations.append(violation)                              # Store current violation
                     quality_margins.append(-violation)                        # Failed SLO contributes negative quality
@@ -2967,13 +2969,25 @@ class Agent:
             # Add historical dependability and current SLO evaluation
             # =================================================================================
             for candidate in candidates:
-                if candidate["type"] == "wan-link":         
+                if candidate["type"] == "wan-link":
                     candidate["dependability"] = (
                         self.metric_reader.get_wan_dependability(
                             flow_id=candidate["state"]["flow-id"],        # Traffic-class identifier
                             wan_link=candidate["name"]                   # Candidate WAN link
                         )
                     )
+            
+                elif candidate["type"] == "tunnel":
+                    candidate["dependability"] = (
+                        self.metric_reader.get_tunnel_dependability(
+                            tunnel_id=candidate["name"]                  # Candidate tunnel
+                        )
+                    )
+            
+                candidate["slo"] = self._evaluate_candidate_slo(
+                    candidate["state"],                                 # Current measured metrics
+                    policy                                              # Configured SLO thresholds
+                )
             # =================================================================================
             # Group candidates according to current SLO condition
             # =================================================================================
