@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# coding: utf-8
 import json
 import logging
 import time
@@ -52,6 +51,7 @@ class Agent:
         self.applied_steering_decisions = {}                                          # traffic-class & currently applied decision key info
         self.pending_steering_decisions = {}                                          # traffic-class & candidate decision waiting for confirmation
         self.steering_confirm_cycles = 3                                              # wait and check whether decision is same for 03 consecutive cycles
+        self.severe_violation_percent = 50.0                                          # Threshold for the SLO violation
 
         self.startup_reconciled = False
         self.startup_reconcile_started = False
@@ -862,10 +862,10 @@ class Agent:
                 loss = metric_state.get("loss-percent")
                 if loss is not None:
                     xml_parts.append(
-                        f"<loss-percent>{loss}</loss-percent>"
+                        f"<loss-percent>{float(loss):.2f}</loss-percent>"
                     )
 
-                bandwidth = metric_state.get("available-bandwidth-kbps")
+                bandwidth = metric_state.get("bandwidth-kbps")
                 if bandwidth is not None:
                     xml_parts.append(
                         f"<available-bandwidth-kbps>{int(bandwidth)}</available-bandwidth-kbps>"
@@ -915,10 +915,10 @@ class Agent:
             loss = metric_state.get("loss-percent")
             if loss is not None:
                 xml_parts.append(
-                    f"<loss-percent>{loss}</loss-percent>"
+                    f"<loss-percent>{float(loss):.2f}</loss-percent>"
                 )
 
-            bandwidth = metric_state.get("available-bandwidth-kbps")
+            bandwidth = metric_state.get("bandwidth-kbps")
             if bandwidth is not None:
                 xml_parts.append(
                     f"<available-bandwidth-kbps>{int(bandwidth)}</available-bandwidth-kbps>"
@@ -1677,9 +1677,7 @@ class Agent:
                     if policy.get("class") != class_name:                                  # skip policies for other traffic classes
                         continue                                                           # continue searching
     
-                    uses_wan_link = (                                                      # check whether this traffic class uses underlay WAN links
-                        policy.get("failover-link-type") == "wan-link"
-                        or policy.get("load-balance-link-type") == "wan-link")
+                    uses_wan_link = (policy.get("link-type") == "wan-link")                # New policy has one common link-type
     
                     if not uses_wan_link:                                      
                         logging.info("Skipping flow monitoring for class=%s because it uses tunnel steering", class_name )
@@ -1691,36 +1689,37 @@ class Agent:
                         logging.warning("Cannot start monitoring for class=%s because Forwarder fwmark is not available yet", class_name)
                         return
     
-                    wan_names = []                                                         # list of WAN candidates used by this policy
-    
-                    if policy.get("primary-wan-link"):                                     # include primary WAN if configured
-                        wan_names.append(policy.get("primary-wan-link"))                   # add primary WAN
-    
-                    wan_names.extend(self._as_list(policy.get("secondary-wan-link")))      # add failover secondary WANs
-                    wan_names.extend(self._as_list(policy.get("load-balance-wan-link")))   # add load-balance WANs
-    
-                    seen_wan_names = set()                                                 # avoid duplicate monitoring requests
-    
-                    for wan_name in wan_names:                                             # start one monitor per WAN candidate
-                        if not wan_name or wan_name in seen_wan_names:                     # skip empty or duplicate names
-                            continue                                                       # continue to next WAN
-    
-                        seen_wan_names.add(wan_name)                                       # remember this WAN was already processed
-    
-                        payload = self.monitoring_manager.start_underlay_flow_monitoring(   # call monitoring manager for this flow over this WAN
-                            traffic_class=parent_dict,                                     # traffic class contains five-tuple
-                            steering_policy=policy,                                        # steering policy contains SLO values
-                            flow_id=flow_id,                                                # flow_id is fwmark in final logic
-                            wan_link_name=wan_name                                          # candidate WAN link used for this probe
+                    wan_links = self._as_list(current_config.get("interfaces", {}).get("underlay", {}).get("wan-link", []))           # Automatically discover all configured WAN links
+                    
+                    for wan in wan_links:
+                        if not isinstance(wan, dict):
+                            continue
+                        if not wan.get("admin-enabled", True):
+                            continue                                                           # Do not monitor administratively disabled WAN
+                    
+                        wan_name = wan.get("name")
+                    
+                        if not wan_name:
+                            continue
+                    
+                        payload = self.monitoring_manager.start_underlay_flow_monitoring(
+                            traffic_class=parent_dict,
+                            steering_policy=policy,
+                            flow_id=flow_id,
+                            wan_link_name=wan_name
                         )
-    
-                        logging.info(                                                      
-                            "Started underlay monitoring for class=%s wan_link=%s payload=%s",class_name, wan_name, payload)
+                    
+                        logging.info(
+                            "Started underlay monitoring for class=%s wan_link=%s payload=%s",
+                            class_name,
+                            wan_name,
+                            payload
+                        )
                     return                                                                
     
                 logging.info("Skipping monitoring for class=%s because no steering policy exists", class_name) # no matching policy found
     
-            elif object_type == "tunnel": 
+            elif object_type == "tunnel":
                 tunnel_name = parent_dict.get("name")
             
                 if not tunnel_name:
@@ -1728,33 +1727,23 @@ class Agent:
                     return
             
                 current_config = self.current_config_cache
-                policies = ([steering_policy] if steering_policy else current_config.get("policy", {}).get("steering", []))
+            
+                policies = (
+                    [steering_policy]
+                    if steering_policy
+                    else current_config.get("policy", {}).get("steering", [])
+                )
             
                 for policy in self._as_list(policies):
             
-                    uses_tunnel = (
-                        policy.get("failover-link-type") == "tunnel"
-                        or policy.get("load-balance-link-type") == "tunnel"
-                    )
-            
-                    if not uses_tunnel:
+                    if policy.get("link-type") != "tunnel":
                         continue
             
-                    tunnel_names = []
+                    if not parent_dict.get("admin-enabled", True):
+                        return
             
-                    if policy.get("primary-tunnel"):
-                        tunnel_names.append(policy.get("primary-tunnel"))
-            
-                    tunnel_names.extend(
-                        self._as_list(policy.get("secondary-tunnel"))
-                    )
-            
-                    tunnel_names.extend(
-                        self._as_list(policy.get("load-balance-tunnel"))
-                    )
-            
-                    if tunnel_name not in tunnel_names:
-                        continue
+                    if not parent_dict.get("resolved-peer"):
+                        return
             
                     payload = self.monitoring_manager.start_overlay_tunnel_monitoring(
                         tunnel=parent_dict,
@@ -1788,7 +1777,6 @@ class Agent:
             # Traffic class monitoring
             # ============================================================
             if object_type == "class":
-    
                 class_name = parent_dict.get("name")
     
                 if not class_name:
@@ -1798,11 +1786,7 @@ class Agent:
                 flow_id = self.flow_id_fwmarks.get(class_name)
     
                 if flow_id is None:
-                    logging.warning(
-                        "Cannot stop monitoring for class=%s because "
-                        "Forwarder fwmark is not available yet",
-                        class_name,
-                    )
+                    logging.warning("Cannot stop monitoring for class=%s because " "Forwarder fwmark is not available yet", class_name,)
                     return
     
                 policy = steering_policy                                              # Use the explicitly supplied OLD steering policy. Do NOT read current_config_cache here.
@@ -1814,56 +1798,25 @@ class Agent:
                         class_name,
                     )
                     return
-    
-                wan_names = []
-    
-                # --------------------------------------------------------
-                # Collect WAN candidates from OLD steering policy
-                # --------------------------------------------------------
-    
-                if policy.get("primary-wan-link"):
-                    wan_names.append(
-                        policy.get("primary-wan-link")
-                    )
-    
-                wan_names.extend(
-                    self._as_list(
-                        policy.get("secondary-wan-link")
-                    )
-                )
-    
-                wan_names.extend(
-                    self._as_list(
-                        policy.get("load-balance-wan-link")
-                    )
-                )
-    
-                # --------------------------------------------------------
-                # Stop old underlay monitoring jobs
-                # --------------------------------------------------------
-    
-                for wan_name in set(wan_names):
-                    if not wan_name:
-                        continue
-    
-                    self.monitoring_manager.stop_underlay_flow_monitoring(
-                        flow_id,
-                        wan_name,
-                    )
+
+                if policy.get("link-type") == "wan-link":                                  # Old steering policy used WAN-link candidates
+                    wan_links = self._as_list(self.current_config_cache.get("interfaces", {}).get("underlay", {}).get("wan-link", []))        # Read all configured WAN links
+                
+                    for wan in wan_links:       
+                        if not isinstance(wan, dict):
+                            continue
+                
+                        wan_name = wan.get("name")
+                
+                        if not wan_name:
+                            continue
+                
+                        self.monitoring_manager.stop_underlay_flow_monitoring(flow_id, wan_name)          # Stop this traffic-class monitoring job on this WAN
     
                 if remove_fwmark:                                                # Remove fwmark only when the class itself is deleted. Do NOT remove it for a steering policy modification.
-                    self.flow_id_fwmarks.pop(
-                        class_name,
-                        None,
-                    )
+                    self.flow_id_fwmarks.pop(class_name, None)
     
-                logging.info(
-                    "Stopped underlay monitoring for class=%s "
-                    "flow_id=%s remove_fwmark=%s",
-                    class_name,
-                    flow_id,
-                    remove_fwmark,
-                )
+                logging.info("Stopped underlay monitoring for class=%s " "flow_id=%s remove_fwmark=%s", class_name, flow_id, remove_fwmark)
     
             # ============================================================
             # Tunnel monitoring
@@ -2323,7 +2276,6 @@ class Agent:
                     class_name = old_parent_dict.get("class")
             
                 if class_name:
-            
                     # ---------------------------------------------------------
                     # First stop jobs belonging to the OLD steering policy.
                     # ---------------------------------------------------------
@@ -2331,51 +2283,37 @@ class Agent:
                         monitoring_stop_candidates.append({
                             "object_type": "steering",
                             "class_name": class_name,
-                            "steering_policy": old_parent_dict,  })
-            
+                            "steering_policy": old_parent_dict,
+                            "new_steering_policy": new_parent_dict})
                     # ---------------------------------------------------------
                     # After commit, start/update jobs using NEW policy.
                     # ---------------------------------------------------------
-                    uses_tunnel = (
-                        new_parent_dict.get("failover-link-type") == "tunnel"
-                        or new_parent_dict.get("load-balance-link-type") == "tunnel"
-                    )
+                    uses_tunnel = (new_parent_dict.get("link-type") == "tunnel")                   # New steering model uses one common link-type
                     
                     if uses_tunnel:
-                        tunnel_names = []
+                        tunnels = self._as_list(self.current_config_cache.get("overlay", {}).get("tunnel", []))     # Automatically discover all configured tunnels
                     
-                        tunnel_names.extend(
-                            self._as_list(new_parent_dict.get("primary-tunnel"))
-                        )
-                        tunnel_names.extend(
-                            self._as_list(new_parent_dict.get("secondary-tunnel"))
-                        )
-                        tunnel_names.extend(
-                            self._as_list(new_parent_dict.get("load-balance-tunnel"))
-                        )
-                    
-                        for tunnel_name in set(tunnel_names):
-                            if not tunnel_name:
+                        for tunnel in tunnels:
+                            if not isinstance(tunnel, dict):
                                 continue
+                            if not tunnel.get("admin-enabled", True):
+                                continue                                                           # Skip administratively disabled tunnel
+                            if not tunnel.get("resolved-peer"):
+                                continue                                                           # Skip tunnel without resolved peer information
                     
-                            for tunnel in self._as_list(
-                                self.current_config_cache.get("overlay", {}).get("tunnel", [])
-                            ):
-                                if tunnel.get("name") == tunnel_name:
-                                    monitoring_start_candidates.append({
-                                        "object_type": "tunnel",
-                                        "parent_dict": tunnel,
-                                        "steering_policy": new_parent_dict
-                                    })
-                                    break
+                            monitoring_start_candidates.append({
+                                "object_type": "tunnel",
+                                "parent_dict": tunnel,
+                                "steering_policy": new_parent_dict
+                            })                                                                      # Start/update shared tunnel monitoring
                     
                     else:
                         monitoring_start_candidates.append({
                             "object_type": "class",
                             "class_name": class_name,
                             "steering_policy": new_parent_dict
-                        })                                   
-            
+                        })                                                                          # WAN steering: start monitoring for this traffic class
+                        
         added = root.find("added")                                                      # contains newly added datastore objects
         
         if added is not None:
@@ -2454,6 +2392,38 @@ class Agent:
                             monitoring_start_candidates.append({
                                 "object_type": "tunnel",
                                 "parent_dict": parent_dict
+                            })
+
+                    elif object_type == "steering":
+                        class_name = parent_dict.get("class")
+                    
+                        if parent_dict.get("link-type") == "tunnel":
+                    
+                            tunnels = self._as_list(self.current_config_cache
+                                .get("overlay", {})
+                                .get("tunnel", [])
+                            )
+                    
+                            for tunnel in tunnels:
+                                if not isinstance(tunnel, dict):
+                                    continue
+                                if not tunnel.get("admin-enabled", True):
+                                    continue
+                                if not tunnel.get("resolved-peer"):
+                                    continue
+                    
+                                monitoring_start_candidates.append({
+                                    "object_type": "tunnel",
+                                    "parent_dict": tunnel,
+                                    "steering_policy": parent_dict
+                                })
+                    
+                        elif parent_dict.get("link-type") == "wan-link":
+                    
+                            monitoring_start_candidates.append({
+                                "object_type": "class",
+                                "class_name": class_name,
+                                "steering_policy": parent_dict
                             })
                     
                     elif object_type == "overlay":
@@ -2590,7 +2560,6 @@ class Agent:
                         )
                     )
                 
-                
                 # Preserve existing behaviour for other partial tunnel deletions
                 for node in other_tunnel_deleted_nodes:
                 
@@ -2621,29 +2590,39 @@ class Agent:
                         and self._local_name(class_xml.tag) == "class"
                     ):
                         deleted_xml = class_xml
+
+                if (
+                    deleted_xml is not None
+                    and self._local_name(deleted_xml.tag) == "policy"
+                ):
+                    steering_xml = self._first_child(deleted_xml)
+                
+                    if (
+                        steering_xml is not None
+                        and self._local_name(steering_xml.tag) == "steering"
+                    ):
+                        deleted_xml = steering_xml
         
-                operations.extend(
-                    self._build_operations_from_parent_xml(
-                        deleted_xml,
-                        ["*"],
-                        delete=True
-                    )
-                )                                                                                     # process non-tunnel deletions normally
+                operations.extend(self._build_operations_from_parent_xml(deleted_xml, ["*"], delete=True))           # process non-tunnel deletions normally
         
                 if deleted_xml is not None:
-        
                     object_type = self._local_name(deleted_xml.tag)                                   # determine deleted object type
                     parent_dict = self._xml_to_dict(deleted_xml)                                      # convert deleted object into Python dict
+
+                    if object_type == "steering":
+                        class_name = parent_dict.get("class")
+                        if class_name:
+                            monitoring_stop_candidates.append({
+                                "object_type": "steering",
+                                "class_name": class_name,
+                                "steering_policy": parent_dict,
+                                "new_steering_policy": {}})
         
                     if object_type == "class":
                         class_name = parent_dict.get("name")                                  # deleted traffic class name
                         old_steering_policy = None                                            # default if no policy exists
                     
-                        policies = self.current_config_cache.get(
-                            "policy", {}
-                        ).get(
-                            "steering", []
-                        )
+                        policies = self.current_config_cache.get("policy", {}).get("steering", [])
                     
                         for policy in self._as_list(policies):                                # search policy belonging to deleted class
                             if policy.get("class") == class_name:
@@ -2686,22 +2665,49 @@ class Agent:
                         "class",
                         item["parent_dict"],
                         steering_policy=item.get("steering_policy"),                        # OLD steering policy
-                        remove_fwmark=True                                                  # class is really deleted
-                    )
+                        remove_fwmark=True)                                                 # class is really deleted
             
-                elif item["object_type"] == "steering":                                     # steering policy changed
-                    self._stop_monitoring_for_object(
-                        "class",
-                        {"name": item["class_name"]},                                       # class still exists
-                        steering_policy=item.get("steering_policy"),                        # OLD steering policy
-                        remove_fwmark=False                                                 # keep fwmark mapping
-                    )
+                elif item["object_type"] == "steering":
+                    old_policy = item.get("steering_policy") or {}
+                    new_policy = item.get("new_steering_policy") or {} 
+
+                    if old_policy.get("link-type") == "wan-link":                            # Old policy used WAN-link monitoring
+                
+                        self._stop_monitoring_for_object(
+                            "class",
+                            {"name": item["class_name"]},
+                            steering_policy=old_policy,
+                            remove_fwmark=False)
+
+                    elif (old_policy.get("link-type") == "tunnel" and new_policy.get("link-type") != "tunnel"):        # Policy changed from tunnel to WAN-link
+                
+                        other_tunnel_policy_exists = any(
+                            isinstance(policy, dict)
+                            and policy.get("class") != item["class_name"]
+                            and policy.get("link-type") == "tunnel"
+                            for policy in self._as_list(
+                                self.current_config_cache
+                                .get("policy", {})
+                                .get("steering", [])
+                            )
+                        )                                                                  # Check whether another traffic class still needs tunnel monitoring
             
+                        if not other_tunnel_policy_exists:
+                            tunnels = self._as_list(
+                                self.current_config_cache
+                                .get("overlay", {})
+                                .get("tunnel", [])
+                            )
+                            for tunnel in tunnels:
+                                if not isinstance(tunnel, dict):
+                                    continue                
+                                if not tunnel.get("name"):
+                                    continue
+                
+                                self._stop_monitoring_for_object("tunnel", tunnel)          # Stop shared tunnel monitor only when no class still needs it
+                            
                 elif item["object_type"] == "tunnel":                                       # tunnel deleted
-                    self._stop_monitoring_for_object(
-                        "tunnel",
-                        item["parent_dict"]
-                    )
+                    self._stop_monitoring_for_object("tunnel", item["parent_dict"])
 
             for item in monitoring_start_candidates:                                        # start/update monitoring only after real commit
                 if item["object_type"] == "class":                                           # traffic class added/changed or steering changed
@@ -2770,214 +2776,407 @@ class Agent:
     # ===========================================================================================================
     # Runtime steering decisions (Decisions made according to Metric values recived from Monitoring module)
     # ===========================================================================================================
-    def _candidate_satisfies_slo(self, candidate_state, policy):
-        if not candidate_state:                                                            #If there is no state object, candidate is invalid.
-            return False
+    def _evaluate_candidate_slo(self, state, policy):
+        configured = 0                                                       # Number of SLO constraints evaluated
+        satisfied = 0                                                        # Number of SLO constraints satisfied
+        violations = []                                                      # Normalized violations for failed SLOs
+        quality_margins = []                                                 # Normalized current multi-SLO quality margins
+        missing_metric = False                                               # Required SLO measurement unavailable
+    
+        for leaf_name, threshold in policy.items():                           # Examine every leaf in the steering policy
+            if leaf_name.startswith("max-"):                                 
+                direction = "max"                                            
+                metric_name = leaf_name[4:]                                   # Remove "max-" prefix
+            elif leaf_name.startswith("min-"):                               
+                direction = "min"                                           
+                metric_name = leaf_name[4:]                                   # Remove "min-" prefix
+            else:
+                continue                                                      # Ignore class, steering-mode, link-type, etc.
+    
+            if threshold is None:
+                continue                                                      # Ignore SLO leaves without configured values
 
-        oper_status = candidate_state.get("oper-status")                                   #Reads the operational status.
-        if oper_status not in ["up", "degraded"]:                                         #Only candidates with up or degraded are accepted. Anything else is rejected
-            return False
+            configured += 1                                                   # One valid SLO is being evaluated
+    
+            measured = state.get(metric_name)                                 # Find corresponding measured metric
+    
+            if measured is None:
+                missing_metric = True                                         # Cannot evaluate this configured SLO
+                continue                                                    
+    
+            threshold = float(threshold)                                     
+            measured = float(measured)                                       
+    
+            if direction == "max":                                                
+                if measured <= threshold:
+                    satisfied += 1                                                                          # Candidate passes this SLO   
+                    quality_margins.append((threshold - measured) / threshold if threshold > 0 else 0.0)    # Positive margin: larger means better
+                else:
+                    if threshold > 0:
+                        violation = (measured - threshold) / threshold
+                    else:
+                        violation = (measured - threshold) / 1.0
+                    
+                    violations.append(violation)                              # Store current violation
+                    quality_margins.append(-violation)                        # Failed SLO contributes negative quality
+                    
+            elif direction == "min":                                          
+                if measured >= threshold:
+                    satisfied += 1                                                                   # Candidate passes this SLO
+                    quality_margins.append((measured - threshold) / threshold if threshold > 0 else 0.0)        # Positive margin: larger means better
+                else:
+                    violation = ((threshold - measured) / threshold if threshold > 0 else 0.0)
 
-        max_latency = policy.get("max-latency-ms")                                         #Reads max allowed latency from policy.
-        if max_latency is not None:
-            latency = candidate_state.get("latency-ms")                                    #Reads measured latency from state
-            if latency is None or latency > max_latency:                                   #Reject if latency is missing or exceeds the threshold.
-                return False
-
-        max_jitter = policy.get("max-jitter-ms")                                           #Reads max allowed jitter from policy.
-        if max_jitter is not None:
-            jitter = candidate_state.get("jitter-ms")                                      #Reads measured jitter from state
-            if jitter is None or jitter > max_jitter:                                      #Reject if jitter is missing or exceeds the threshold
-                return False
-
-        max_loss = policy.get("max-loss-percent")                                          #Reads max allowed packet loss from policy.
-        if max_loss is not None:
-            loss = candidate_state.get("loss-percent")                                     #Reads measured packet loss from state
-            if loss is None or loss > float(max_loss):                                     #Reject if packet loss is missing or exceeds the threshold
-                return False
-
-        min_bw = policy.get("min-bandwidth-kbps")                                          #Reads min allowed BW from policy.
-        if min_bw is not None:
-            bw = candidate_state.get("available-bandwidth-kbps")                           #Reads available BW from state
-            if bw is None or bw < min_bw:                                                  #Reject if BW is missing or less than the threshold
-                return False
-
-        return True                                                                        #If all checks pass, candidate satisfies the SLO
-
-    def _metric_to_candidate_state(self, name, metric, flow_id=None):
+                    violations.append(violation)                              # Store current violation
+                    quality_margins.append(-violation)                        # Failed SLO contributes negative quality
+     
+        max_violation = max(violations, default=0.0)                                                 # Largest individual SLO violation
+        average_violation = (sum(violations) / len(violations) if violations  else 0.0)              # Average violation across failed SLOs
+        current_quality = (sum(quality_margins) / len(quality_margins) if quality_margins else 0.0)  # Overall normalized current multi-SLO quality
+    
+        return {
+            "configured-count": configured,                                   # Number of evaluated SLOs
+            "satisfied-count": satisfied,                                     # Number of SLOs passed
+            "missing-metric": missing_metric,
+            "fully-compliant": (configured > 0 and satisfied == configured),  # True only when every configured SLO passes
+            "max-normalized-violation": max_violation,                        # Used for severe classification
+            "average-normalized-violation": average_violation,                # Used for degraded-path ranking
+            "current-multi-slo-quality": current_quality,                     # Combined current quality of all configured SLOs
+            "severe": (max_violation * 100.0 >= self.severe_violation_percent)
+        }
+        
+    def _metric_to_candidate_state(self, name, metric, flow_id=None):    
+        loss = metric.get("loss_percent")
+    
+        if loss is None or not 0 <= loss <= 100:
+            oper_status = "unknown"                          # Missing or invalid measurement
+        elif loss == 100:
+            oper_status = "down"                             # Complete packet loss
+        else:
+            oper_status = "up"                               # Path is reachable
+    
         state = {
-            "name": name,                                                                  # WAN link name or tunnel name
-            "oper-status": "down" if metric.get("stale") else "up",                       # stale metric means candidate is down
+            "name": name,
+            "oper-status": oper_status,
             "latency-ms": metric.get("latency_ms"),
             "jitter-ms": metric.get("jitter_ms"),
-            "loss-percent": metric.get("loss_percent"),
-            "available-bandwidth-kbps": metric.get("available_bandwidth_kbps"),
+            "loss-percent": loss,
+            "bandwidth-kbps": metric.get("bandwidth_kbps"),
             "metric-source": metric.get("source"),
             "metric-reason": metric.get("reason"),
-            "metric-timestamp": metric.get("timestamp")}
+            "metric-timestamp": metric.get("timestamp"),
+            "metric-timestamps": metric.get("metric_timestamps", {}) }
     
         if flow_id is not None:
-            state["flow-id"] = str(flow_id)                                                # only added for underlay flow metrics
+            state["flow-id"] = str(flow_id)                  # Added only for underlay metrics
     
         return state
     
-    def _extract_candidate_states(self, policy, flow_state_map, tunnel_state_map):        # Build candidates using per-WAN flow metrics for underlay and tunnel metrics for overlay
-        traffic_class = policy.get("class")                                               # traffic class associated with this policy
-        steering_mode = policy.get("steering-mode")                                       # failover or load-balance
-        candidates = []                                                                   # final candidate list
+    def _extract_candidate_states(self, policy, current_config, flow_state_map, tunnel_state_map):        # Build candidates using per-WAN flow metrics for underlay and tunnel metrics for overlay
+        traffic_class = policy.get("class")                                          
+        link_type = policy.get("link-type")
+        candidates = []                                                                   
     
-        if not traffic_class:                                                             # traffic class is required
-            return candidates                                                             # without class, flow metric cannot be selected
+        if not traffic_class:                                                             
+            return candidates                                                            
     
-        if steering_mode == "failover":                                                   # failover selects first eligible candidate in order
-            failover_link_type = policy.get("failover-link-type")                         # wan-link or tunnel
-    
-            if failover_link_type == "wan-link":                                          # failover over underlay WAN links
-                ordered_names = []                                                        # candidate WAN links in policy order
-    
-                primary = policy.get("primary-wan-link")                                  # primary WAN link
-                if primary:                                                               # if primary is configured
-                    ordered_names.append(primary)                                         # add primary first
-    
-                ordered_names.extend(self._as_list(policy.get("secondary-wan-link")))     # add secondary WAN links after primary
-    
-                for wan_name in ordered_names:                                            # loop through candidate WAN links
-                    state = flow_state_map.get(traffic_class, {}).get(wan_name)           # get metric for this traffic class through this WAN link
-    
-                    if state:                                                             # if metric state exists
-                        candidates.append(("wan-link", wan_name, state))                  # add WAN candidate with its own metric state
-    
-            elif failover_link_type == "tunnel":                                          # failover over overlay tunnels
-                ordered_names = []                                                        # candidate tunnels in policy order
-    
-                primary = policy.get("primary-tunnel")                                    # primary tunnel
-                if primary:                                                               # if primary tunnel exists
-                    ordered_names.append(primary)                                         # add primary first
-    
-                ordered_names.extend(self._as_list(policy.get("secondary-tunnel")))       # add secondary tunnels after primary
-    
-                for tunnel_name in ordered_names:                                         # loop through candidate tunnels
-                    state = tunnel_state_map.get(tunnel_name)                             # get tunnel health metric
-    
-                    if state:                                                             # if metric state exists
-                        candidates.append(("tunnel", tunnel_name, state))                 # add tunnel candidate
-    
-        elif steering_mode == "load-balance":                                             # load-balance selects all eligible candidates
-            load_balance_link_type = policy.get("load-balance-link-type")                 # wan-link or tunnel
-    
-            if load_balance_link_type == "wan-link":                                      # load-balance over underlay WAN links
-                for wan_name in self._as_list(policy.get("load-balance-wan-link")):       # loop through configured WAN members
-                    state = flow_state_map.get(traffic_class, {}).get(wan_name)           # get metric for this traffic class through this WAN link
-    
-                    if state:                                                             # if metric state exists
-                        candidates.append(("wan-link", wan_name, state))                  # add WAN candidate with its own metric state
-    
-            elif load_balance_link_type == "tunnel":                                      # load-balance over overlay tunnels
-                for tunnel_name in self._as_list(policy.get("load-balance-tunnel")):      # loop through configured tunnel members
-                    state = tunnel_state_map.get(tunnel_name)                             # get tunnel health metric
-    
-                    if state:                                                             # if metric state exists
-                        candidates.append(("tunnel", tunnel_name, state))                 # add tunnel candidate
-    
+        if link_type == "wan-link":
+            wan_links = (current_config.get("interfaces", {}).get("underlay", {}).get("wan-link", []))
+        
+            for wan in self._as_list(wan_links):
+                if not wan.get("admin-enabled", True):
+                    continue
+        
+                wan_name = wan.get("name")
+        
+                if not wan_name:
+                    continue
+        
+                state = (flow_state_map.get(traffic_class, {}).get(wan_name))
+        
+                if not state:
+                    continue
+
+                if state.get("oper-status") != "up":
+                    continue                                                         # Exclude DOWN and UNKNOWN paths
+        
+                candidates.append({"type": "wan-link","name": wan_name, "state": state })
+
+        elif link_type == "tunnel":
+                tunnels = (current_config.get("overlay", {}).get("tunnel", []))
+        
+                for tunnel in self._as_list(tunnels):
+                    if not tunnel.get("admin-enabled", True):
+                        continue
+                    if not tunnel.get("resolved-peer"):
+                        continue
+        
+                    tunnel_name = tunnel.get("name")
+        
+                    if not tunnel_name:
+                        continue
+        
+                    state = tunnel_state_map.get(tunnel_name)
+        
+                    if not state:
+                        continue
+
+                    if state.get("oper-status") != "up":
+                        continue                                                           # Exclude DOWN and UNKNOWN paths
+        
+                    candidates.append({"type": "tunnel", "name": tunnel_name,"state": state})
+
         return candidates                                                                 # return all candidates for this policy
+
+    # ===========================================================================================================
+    # Dependability helper
+    # ===========================================================================================================
+    def _candidate_dependability(self, candidate):
+        dependability = candidate.get("dependability", {})
+    
+        if not dependability.get("history-sufficient", False):
+            return (-1.0, float("-inf"))                    # No usable historical data
+    
+        availability = dependability.get("availability-percent")
+        failure_frequency = dependability.get("failure-frequency")
+    
+        if availability is None:
+            return (-1.0, float("-inf"))                    # Availability unavailable
+    
+        return (
+            float(availability),                           # Higher availability is better
+            
+            -float(failure_frequency)
+            if failure_frequency is not None
+            else float("-inf")                             # Lower failure frequency is better
+        )
     
     def _make_steering_decisions(self, current_config, flow_state_map, tunnel_state_map):
-        decisions = []                                                                      #Creates an empty list for steering decisions.
-
-        steering_policies = current_config.get("policy", {}).get("steering", [])            #Reads steering policies from config.          
-
-        for policy in steering_policies:                                                    #Loops through each steering policy.
-            traffic_class = policy.get("class")                                             #Reads traffic class associated with this policy.
+        decisions = []                                                                      
+    
+        steering_policies = current_config.get("policy", {}).get("steering", [])            # Reads steering policies from config
+    
+        for policy in steering_policies:                                                    
+            traffic_class = policy.get("class")                                             # Gets traffic class associated with this policy
+    
             if not traffic_class:
-                continue                                                                    #Skip if missing
-
-            steering_mode = policy.get("steering-mode")                                     #Reads steering mode
-            candidates = self._extract_candidate_states(policy, flow_state_map, tunnel_state_map) #Builds the list of candidate paths according to this policy.
-
-            eligible = []                                                                   #Creates lists for accepted and rejected candidates
-            rejected = []
-
-            for link_type, name, state in candidates:                                       #Loops through each candidate.
-                if self._candidate_satisfies_slo(state, policy):
-                    eligible.append((link_type, name, state))                               #If candidate passes SLO checks, put it in eligible
-                else:
-                    rejected.append({                                                       #If candidate fails, add summary info into rejected
-                        "name": name,
-                        "link-type": link_type,
-                        "oper-status": state.get("oper-status"),
-                        "latency-ms": state.get("latency-ms"),
-                        "jitter-ms": state.get("jitter-ms"),
-                        "loss-percent": state.get("loss-percent"),
-                        "available-bandwidth-kbps": state.get("available-bandwidth-kbps")})
-
-            now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())                     #Creates current UTC timestamp in ISO-like format.
-
-            if steering_mode == "failover":                                                 #Enter failover logic.
-                if eligible:                                                                #If at least one candidate satisfies the SLO
-                    selected_link_type, selected_name, selected_state = eligible[0]          #Choose the first eligible candidate.
-
-                    if candidates and selected_name == candidates[0][1]:
-                        reason = "primary path satisfies SLO"
-                    else:
-                        reason = "primary path failed SLO; failed over to next eligible path"
-
+                continue                                                                
+    
+            steering_mode = policy.get("steering-mode")                                   
+    
+            candidates = self._extract_candidate_states(policy, current_config, flow_state_map, tunnel_state_map)    # Builds candidate paths automatically from CPE configuration
+            # =================================================================================
+            # Add historical dependability and current SLO evaluation
+            # =================================================================================
+            for candidate in candidates:
+                if candidate["type"] == "wan-link":
+                    candidate["dependability"] = (
+                        self.metric_reader.get_wan_dependability(
+                            flow_id=candidate["state"]["flow-id"],        # Traffic-class identifier
+                            wan_link=candidate["name"]                   # Candidate WAN link
+                        )
+                    )
+            
+                elif candidate["type"] == "tunnel":
+                    candidate["dependability"] = (
+                        self.metric_reader.get_tunnel_dependability(
+                            tunnel_id=candidate["name"]                  # Candidate tunnel
+                        )
+                    )
+            
+                candidate["slo"] = self._evaluate_candidate_slo(
+                    candidate["state"],                                 # Current measured metrics
+                    policy                                              # Configured SLO thresholds
+                )
+            # =================================================================================
+            # Group candidates according to current SLO condition
+            # =================================================================================
+            compliant = [candidate for candidate in candidates if candidate["slo"]["fully-compliant"]]    # Candidates satisfying every configured SLO
+            non_severe = [candidate for candidate in candidates 
+                          if not candidate["slo"]["severe"] and not candidate["slo"]["missing-metric"] ]  # Candidates without severe SLO violation or exclude incomplete SLO evaluations    
+            now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())                                   # Current UTC timestamp
+        
+            # =================================================================================
+            # FAILOVER
+            # =================================================================================
+            if steering_mode == "failover":
+                # -------------------------------------------------------------------------
+                # Case 1: At least one fully compliant candidate exists
+                # -------------------------------------------------------------------------
+                if compliant:
+                    ranked = sorted(
+                        compliant,               
+                        key=lambda candidate: (
+                            *self._candidate_dependability(candidate),          # 1. Highest availability
+                                                                                # 2. Lowest failure frequency
+                    
+                            candidate["slo"]["current-multi-slo-quality"]       # 3. Highest current SLO quality
+                        ),            
+                        reverse=True
+                    )
+                    selected = ranked[0]                                                     # Best compliant path becomes active path
+    
+                    backup_order = [candidate["name"] for candidate in ranked[1:]]           # Remaining compliant paths become backups
+    
                     decision = {
                         "action": "set-active-path",
                         "traffic-class": traffic_class,
-                        "selected-path": selected_name,
-                        "selected-path-type": selected_link_type,
+                        "selected-path": selected["name"],
+                        "selected-path-type": policy.get("link-type"),
                         "decision-status": "selected",
-                        "reason": reason,
+                        "reason": "fully compliant path selected using historical dependability",
                         "last-change": now_ts,
                         "candidate-summary": {
-                            "eligible": [item[1] for item in eligible],
-                            "rejected": rejected}}
-                else:                                                                       #If no candidate is eligible, creates a no-path decision.
-                    decision = {
-                        "action": "set-active-path",
-                        "traffic-class": traffic_class,
-                        "selected-path": None,
-                        "selected-path-type": policy.get("failover-link-type"),
-                        "decision-status": "no-path",
-                        "reason": "no candidate satisfies SLO or candidates are down",
-                        "last-change": now_ts,
-                        "candidate-summary": {
-                            "eligible": [],
-                            "rejected": rejected}}
-
+                            "active": selected["name"],        
+                            "backup-order": backup_order
+                        }
+                    }
+                # -------------------------------------------------------------------------
+                # Case 2: No fully compliant candidate exists
+                # -------------------------------------------------------------------------
+                else:
+                    degraded = [candidate for candidate in non_severe if not candidate["slo"]["fully-compliant"]]     # Keeps only degraded but non-severe candidates
+    
+                    if degraded:
+                        max_satisfied = max(candidate["slo"]["satisfied-count"] for candidate in degraded)            # Finds highest number of satisfied SLOs
+    
+                        best_group = [candidate for candidate in degraded
+                            if candidate["slo"]["satisfied-count"] == max_satisfied]                                  # Keeps candidates tied on best SLO count
+    
+                        ranked = sorted(
+                            best_group,                        
+                            key=lambda candidate: (
+                                *self._candidate_dependability(candidate),          # 1. Highest availability
+                                                                                    # 2. Lowest failure frequency                      
+                                -candidate["slo"]["average-normalized-violation"],   # 3. Lowest SLO violation
+                                candidate["slo"]["current-multi-slo-quality"]       # 4. Highest current SLO quality
+                            ),                  
+                            reverse=True
+                        )
+    
+                        selected = ranked[0]                                                  # Best degraded candidate becomes active
+    
+                        backup_order = [candidate["name"] for candidate in ranked[1:]]        # Remaining tied candidates become backups
+    
+                        decision = {
+                            "action": "set-active-path",
+                            "traffic-class": traffic_class,
+                            "selected-path": selected["name"],
+                            "selected-path-type": policy.get("link-type"),
+                            "decision-status": "selected",
+                            "reason": "best non-severe degraded path selected using SLO count and historical dependability",
+                            "last-change": now_ts,
+                            "candidate-summary": {
+                                "active": selected["name"],
+                                "backup-order": backup_order
+                            }
+                        }
+    
+                    else:
+    
+                        decision = {
+                            "action": "set-active-path",
+                            "traffic-class": traffic_class,
+                            "selected-path": None,
+                            "selected-path-type": policy.get("link-type"),
+                            "decision-status": "no-path",
+                            "reason": "no acceptable candidate path is available",
+                            "last-change": now_ts,
+                            "candidate-summary": {
+                                "active": None,
+                                "backup-order": []
+                            }
+                        }
+    
                 decisions.append(decision)
-
-            elif steering_mode == "load-balance":                                          #Enter load-balance logic
-                if eligible:                                                                #If some candidates satisfy SLO:
-                    eligible_names = [item[1] for item in eligible]
-
-                    decision = {                                                            #Creates load-balance decision listing all selected paths
+    
+            # =================================================================================
+            # LOAD BALANCE
+            # =================================================================================
+            elif steering_mode == "load-balance":
+                # -------------------------------------------------------------------------
+                # Case 1: Fully compliant candidates exist
+                # -------------------------------------------------------------------------
+                if compliant:
+                    ranked = sorted(
+                        compliant,                    
+                        key=lambda candidate: (
+                            *self._candidate_dependability(candidate),          # 1. Highest availability
+                                                                                # 2. Lowest failure frequency        
+                            candidate["slo"]["current-multi-slo-quality"]       # 3. Highest current SLO quality
+                        ),                
+                        reverse=True
+                    )
+                        
+                    eligible_names = [candidate["name"] for candidate in ranked]               # All fully compliant candidates remain eligible
+    
+                    decision = {
                         "action": "set-load-balance-policy",
                         "traffic-class": traffic_class,
                         "eligible-paths": eligible_names,
-                        "selected-path-type": policy.get("load-balance-link-type"),
+                        "selected-path-type": policy.get("link-type"),
                         "decision-status": "selected",
-                        "reason": "Candidates satisfying SLO for Load-Balance",
+                        "reason": "fully compliant candidates selected for load balancing",
                         "last-change": now_ts,
                         "candidate-summary": {
-                            "eligible": eligible_names,
-                            "rejected": rejected}}
-                else:                                                                       #If none are eligible, create a no-path load-balance decision.
-                    decision = {
-                        "action": "set-load-balance-policy",
-                        "traffic-class": traffic_class,
-                        "eligible-paths": [],
-                        "selected-path-type": policy.get("load-balance-link-type"),
-                        "decision-status": "no-path",
-                        "reason": "no load-balance candidate satisfies SLO or candidates are down",
-                        "last-change": now_ts,
-                        "candidate-summary": {
-                            "eligible": [],
-                            "rejected": rejected}}
-
+                            "eligible": eligible_names
+                        }
+                    }
+                # -------------------------------------------------------------------------
+                # Case 2: No fully compliant candidate exists
+                # -------------------------------------------------------------------------
+                else:
+                    degraded = [candidate for candidate in non_severe if not candidate["slo"]["fully-compliant"]]         # Keeps degraded but acceptable paths
+    
+                    if degraded:
+                        ranked = sorted(
+                            degraded,                    
+                            key=lambda candidate: (
+                                -candidate["slo"]["average-normalized-violation"],   # 1. Lowest SLO violation
+                        
+                                *self._candidate_dependability(candidate)           # 2. Highest availability
+                                                                                    # 3. Lowest failure frequency
+                            ),                     
+                            reverse=True
+                        )
+    
+                        eligible_names = [
+                            candidate["name"]
+                            for candidate in ranked
+                        ]
+    
+                        decision = {
+                            "action": "set-load-balance-policy",
+                            "traffic-class": traffic_class,
+                            "eligible-paths": eligible_names,
+                            "selected-path-type": policy.get("link-type"),
+                            "decision-status": "selected",
+                            "reason": "best non-severe degraded candidates selected for load balancing",
+                            "last-change": now_ts,
+                            "candidate-summary": {
+                                "eligible": eligible_names
+                            }
+                        }
+    
+                    else:
+    
+                        decision = {
+                            "action": "set-load-balance-policy",
+                            "traffic-class": traffic_class,
+                            "eligible-paths": [],
+                            "selected-path-type": policy.get("link-type"),
+                            "decision-status": "no-path",
+                            "reason": "no acceptable load-balance candidate is available",
+                            "last-change": now_ts,
+                            "candidate-summary": {
+                                "eligible": []
+                            }
+                        }
+    
                 decisions.append(decision)
+    
+        return decisions                                                                     # Returns all calculated steering decisions
 
-        return decisions                                                                     #returns all steering decisions.
 
     def _stabilize_steering_decisions(self, steering_decisions):
         stable_decisions = []
@@ -3141,65 +3340,56 @@ class Agent:
     
             if not traffic_class:
                 continue
-    
-            uses_wan_link = (
-                policy.get("failover-link-type") == "wan-link"
-                or policy.get("load-balance-link-type") == "wan-link"
-            )                                                                               # this policy uses underlay WAN links
-    
-            uses_tunnel = (
-                policy.get("failover-link-type") == "tunnel"
-                or policy.get("load-balance-link-type") == "tunnel"
-            )                                                                               # this policy uses overlay tunnels
-    
-            if uses_wan_link:
+
+            link_type = policy.get("link-type")                                       # Read common candidate path type from new YANG model
+            if link_type == "wan-link":
                 flow_id = self.flow_id_fwmarks.get(traffic_class)
-            
                 if flow_id is None:
                     logging.warning("Skipping underlay metric lookup for class=%s because fwmark is unavailable", traffic_class)
                     continue
             
                 flow_state_map.setdefault(traffic_class, {})
             
-                wan_names = []
+                wan_links = self._as_list(current_config.get("interfaces", {}).get("underlay", {}).get("wan-link", []))          # Automatically get all configured WAN links
             
-                if policy.get("primary-wan-link"):
-                    wan_names.append(policy.get("primary-wan-link"))
+                for wan in wan_links:
+                    if not isinstance(wan, dict):
+                        continue      
+                    if not wan.get("admin-enabled", True):
+                        continue                                                       # Skip administratively disabled WAN
             
-                wan_names.extend(self._as_list(policy.get("secondary-wan-link")))
-                wan_names.extend(self._as_list(policy.get("load-balance-wan-link")))
+                    wan_name = wan.get("name")
             
-                seen_wan_names = set()
-            
-                for wan_name in wan_names:
-                    if not wan_name or wan_name in seen_wan_names:
+                    if not wan_name:
                         continue
             
-                    seen_wan_names.add(wan_name)
+                    metric = self.metric_reader.get_flow_metric(flow_id, wan_name)                                     # Read current flow-specific metric for this WAN
+                    flow_state_map[traffic_class][wan_name] = (self._metric_to_candidate_state(wan_name, metric, flow_id))      
             
-                    metric = self.metric_reader.get_flow_metric(flow_id, wan_name)
+            elif link_type == "tunnel":  
+                tunnels = self._as_list(current_config.get("overlay", {}).get("tunnel", []))                           # Automatically get all configured tunnels
             
-                    flow_state_map[traffic_class][wan_name] = self._metric_to_candidate_state(wan_name, metric,flow_id)          # store one flow state per traffic class per wan link
-    
-            if uses_tunnel:
-                tunnel_names = []                                                           # collect tunnel candidates used by this policy
-    
-                if policy.get("primary-tunnel"):
-                    tunnel_names.append(policy.get("primary-tunnel"))
-    
-                tunnel_names.extend(self._as_list(policy.get("secondary-tunnel")))
-                tunnel_names.extend(self._as_list(policy.get("load-balance-tunnel")))
-    
-                for tunnel_name in tunnel_names:
-                    if not tunnel_name or tunnel_name in tunnel_state_map:
+                for tunnel in tunnels:
+                    if not isinstance(tunnel, dict):
                         continue
-    
-                    metric = self.metric_reader.get_tunnel_metric(tunnel_name)              # read tunnel health metric
-    
-                    tunnel_state_map[tunnel_name] = self._metric_to_candidate_state(
-                        tunnel_name,
-                        metric
-                    )                                                                       # store tunnel state by tunnel name
+            
+                    if not tunnel.get("admin-enabled", True):
+                        continue                                                       # Skip administratively disabled tunnel
+            
+                    if not tunnel.get("resolved-peer"):
+                        continue                                                       # Skip tunnel without resolved peer
+            
+                    tunnel_name = tunnel.get("name")
+            
+                    if not tunnel_name:
+                        continue
+            
+                    if tunnel_name in tunnel_state_map:
+                        continue                                                       # Avoid duplicate metric lookup
+            
+                    metric = self.metric_reader.get_tunnel_metric(tunnel_name)
+            
+                    tunnel_state_map[tunnel_name] = (self._metric_to_candidate_state(tunnel_name, metric))
     
         steering_decisions = self._make_steering_decisions(current_config, flow_state_map, tunnel_state_map )       # make steering decisions using flow and tunnel states
 

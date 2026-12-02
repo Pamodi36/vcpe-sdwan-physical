@@ -101,11 +101,28 @@ class MonitoringManager:
         destination_ip = resolved_peer.get("peer-local-address")                                # use peer local WG tunnel address as tunnel monitoring destination
 
         if not destination_ip:                                                           
-            raise ValueError("Cannot start tunnel monitoring without peer-address")  
+            raise ValueError("Cannot start tunnel monitoring without peer local address")  
+
+        # ---------------------------------------------------------
+        # SLO required by monitoring adaptive rule engine
+        # ---------------------------------------------------------
+        slo = {
+            "max_latency_ms": steering_policy.get("max-latency-ms"),
+            "max_jitter_ms": steering_policy.get("max-jitter-ms"),
+            "max_loss_percent": steering_policy.get("max-loss-percent"),
+            "min_bandwidth_kbps": steering_policy.get("min-bandwidth-kbps")
+        }
+        
+        slo = {
+            key: value
+            for key, value in slo.items()
+            if value is not None
+        }
 
         payload = {                                                                      # payload sent to vcpe-monitoring
-            "tunnel_id": str(tunnel_id),                                                 # overlay tunnel ID; not a flow_id
-            "destination_ip": destination_ip,            
+            "tunnel_id": str(tunnel_id),                                                 
+            "destination_ip": destination_ip,      
+            "slo": slo
         }
 
         url = f"{self.monitoring_base_url}/monitoring/tunnels"                           # vcpe-monitoring endpoint for tunnel monitoring  
