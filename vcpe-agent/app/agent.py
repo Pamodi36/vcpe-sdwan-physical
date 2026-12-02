@@ -862,7 +862,7 @@ class Agent:
                 loss = metric_state.get("loss-percent")
                 if loss is not None:
                     xml_parts.append(
-                        f"<loss-percent>{loss}</loss-percent>"
+                        f"<loss-percent>{float(loss):.2f}</loss-percent>"
                     )
 
                 bandwidth = metric_state.get("bandwidth-kbps")
@@ -915,7 +915,7 @@ class Agent:
             loss = metric_state.get("loss-percent")
             if loss is not None:
                 xml_parts.append(
-                    f"<loss-percent>{loss}</loss-percent>"
+                    f"<loss-percent>{float(loss):.2f}</loss-percent>"
                 )
 
             bandwidth = metric_state.get("bandwidth-kbps")
@@ -2781,6 +2781,7 @@ class Agent:
         satisfied = 0                                                        # Number of SLO constraints satisfied
         violations = []                                                      # Normalized violations for failed SLOs
         quality_margins = []                                                 # Normalized current multi-SLO quality margins
+        missing_metric = False                                               # Required SLO measurement unavailable
     
         for leaf_name, threshold in policy.items():                           # Examine every leaf in the steering policy
             if leaf_name.startswith("max-"):                                 
@@ -2800,6 +2801,7 @@ class Agent:
             measured = state.get(metric_name)                                 # Find corresponding measured metric
     
             if measured is None:
+                missing_metric = True                                         # Cannot evaluate this configured SLO
                 continue                                                    
     
             threshold = float(threshold)                                     
@@ -2810,7 +2812,8 @@ class Agent:
                     satisfied += 1                                                                          # Candidate passes this SLO   
                     quality_margins.append((threshold - measured) / threshold if threshold > 0 else 0.0)    # Positive margin: larger means better
                 else:
-                    violation = ((measured - threshold) / threshold if threshold > 0 else 0.0)          # Normalize amount above maximum
+                    violation = (if threshold > 0: violation = (measured - threshold) / threshold
+                                else:  violation = (measured - threshold) / 1.0)                          # Normalize amount above maximum
                     
                     violations.append(violation)                              # Store current violation
                     quality_margins.append(-violation)                        # Failed SLO contributes negative quality
@@ -2832,6 +2835,7 @@ class Agent:
         return {
             "configured-count": configured,                                   # Number of evaluated SLOs
             "satisfied-count": satisfied,                                     # Number of SLOs passed
+            "missing-metric": missing_metric,
             "fully-compliant": (configured > 0 and satisfied == configured),  # True only when every configured SLO passes
             "max-normalized-violation": max_violation,                        # Used for severe classification
             "average-normalized-violation": average_violation,                # Used for degraded-path ranking
@@ -2839,20 +2843,30 @@ class Agent:
             "severe": (max_violation * 100.0 >= self.severe_violation_percent)
         }
         
-    def _metric_to_candidate_state(self, name, metric, flow_id=None):
+    def _metric_to_candidate_state(self, name, metric, flow_id=None):    
+        loss = metric.get("loss_percent")
+    
+        if loss is None or not 0 <= loss <= 100:
+            oper_status = "unknown"                          # Missing or invalid measurement
+        elif loss == 100:
+            oper_status = "down"                             # Complete packet loss
+        else:
+            oper_status = "up"                               # Path is reachable
+    
         state = {
-            "name": name,                                                                  # WAN link name or tunnel name
-            "oper-status": "down" if metric.get("stale") else "up",                       # stale metric means candidate is down
+            "name": name,
+            "oper-status": oper_status,
             "latency-ms": metric.get("latency_ms"),
             "jitter-ms": metric.get("jitter_ms"),
-            "loss-percent": metric.get("loss_percent"),
-            "bandwidth-kbps": metric.get("bandwidth_kbps"),                 
+            "loss-percent": loss,
+            "bandwidth-kbps": metric.get("bandwidth_kbps"),
             "metric-source": metric.get("source"),
             "metric-reason": metric.get("reason"),
-            "metric-timestamp": metric.get("timestamp")}
+            "metric-timestamp": metric.get("timestamp"),
+            "metric-timestamps": metric.get("metric_timestamps", {}) }
     
         if flow_id is not None:
-            state["flow-id"] = str(flow_id)                                                # only added for underlay flow metrics
+            state["flow-id"] = str(flow_id)                  # Added only for underlay metrics
     
         return state
     
@@ -2868,7 +2882,6 @@ class Agent:
             wan_links = (current_config.get("interfaces", {}).get("underlay", {}).get("wan-link", []))
         
             for wan in self._as_list(wan_links):
-        
                 if not wan.get("admin-enabled", True):
                     continue
         
@@ -2883,7 +2896,7 @@ class Agent:
                     continue
 
                 if state.get("oper-status") != "up":
-                    continue                                                        # Exclude unavailable/stale path from steering
+                    continue                                                         # Exclude DOWN and UNKNOWN paths
         
                 candidates.append({"type": "wan-link","name": wan_name, "state": state })
 
@@ -2891,7 +2904,6 @@ class Agent:
                 tunnels = (current_config.get("overlay", {}).get("tunnel", []))
         
                 for tunnel in self._as_list(tunnels):
-        
                     if not tunnel.get("admin-enabled", True):
                         continue
                     if not tunnel.get("resolved-peer"):
@@ -2908,7 +2920,7 @@ class Agent:
                         continue
 
                     if state.get("oper-status") != "up":
-                        continue                                                          # Exclude unavailable/stale tunnel
+                        continue                                                           # Exclude DOWN and UNKNOWN paths
         
                     candidates.append({"type": "tunnel", "name": tunnel_name,"state": state})
 
@@ -2918,17 +2930,24 @@ class Agent:
     # Dependability helper
     # ===========================================================================================================
     def _candidate_dependability(self, candidate):
-        dependability = candidate.get("dependability", {})                                # Read historical path statistics
+        dependability = candidate.get("dependability", {})
     
         if not dependability.get("history-sufficient", False):
-            return None                                                                    # Unknown history must not be interpreted as bad history
+            return (-1.0, float("-inf"))                    # No usable historical data
     
-        availability = dependability.get("availability-percent")                           # Use historical availability for current ranking
+        availability = dependability.get("availability-percent")
+        failure_frequency = dependability.get("failure-frequency")
     
         if availability is None:
-            return None                                                        # No usable dependability score
+            return (-1.0, float("-inf"))                    # Availability unavailable
     
-        return float(availability)                                             # Higher historical availability means better path
+        return (
+            float(availability),                           # Higher availability is better
+            
+            -float(failure_frequency)
+            if failure_frequency is not None
+            else float("-inf")                             # Lower failure frequency is better
+        )
     
     def _make_steering_decisions(self, current_config, flow_state_map, tunnel_state_map):
         decisions = []                                                                      
@@ -2947,23 +2966,20 @@ class Agent:
             # =================================================================================
             # Add historical dependability and current SLO evaluation
             # =================================================================================
-            for candidate in candidates:                                                    
-                if candidate["type"] == "wan-link":
-                    candidate["dependability"] = (self.metric_reader.get_wan_dependability(wan_link=candidate["name"]))              
-
-                elif candidate["type"] == "tunnel":
-                    candidate["dependability"] = (self.metric_reader.get_tunnel_dependability(tunnel_id=candidate["name"]))
-    
-                candidate["slo"] = self._evaluate_candidate_slo(
-                    candidate["state"],                                                     # Current path metric snapshot
-                    policy                                                                  # SLO thresholds configured for this traffic class
-                ) 
+            for candidate in candidates:
+                if candidate["type"] == "wan-link":         
+                    candidate["dependability"] = (
+                        self.metric_reader.get_wan_dependability(
+                            flow_id=candidate["state"]["flow-id"],        # Traffic-class identifier
+                            wan_link=candidate["name"]                   # Candidate WAN link
+                        )
+                    )
             # =================================================================================
             # Group candidates according to current SLO condition
             # =================================================================================
             compliant = [candidate for candidate in candidates if candidate["slo"]["fully-compliant"]]    # Candidates satisfying every configured SLO
-            non_severe = [candidate for candidate in candidates if not candidate["slo"]["severe"]]        # Candidates without severe SLO violation
-    
+            non_severe = [candidate for candidate in candidates 
+                          if not candidate["slo"]["severe"] and not candidate["slo"]["missing-metric"] ]  # Candidates without severe SLO violation or exclude incomplete SLO evaluations    
             now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())                                   # Current UTC timestamp
         
             # =================================================================================
@@ -2975,14 +2991,13 @@ class Agent:
                 # -------------------------------------------------------------------------
                 if compliant:
                     ranked = sorted(
-                        compliant,
+                        compliant,               
                         key=lambda candidate: (
-                            self._candidate_dependability(candidate)
-                            if self._candidate_dependability(candidate) is not None
-                            else -1.0,                                                        # 1. Historical dependability
+                            *self._candidate_dependability(candidate),          # 1. Highest availability
+                                                                                # 2. Lowest failure frequency
                     
-                            candidate["slo"]["current-multi-slo-quality"]                     # 2. Current multi-SLO quality
-                        ),
+                            candidate["slo"]["current-multi-slo-quality"]       # 3. Highest current SLO quality
+                        ),            
                         reverse=True
                     )
                     selected = ranked[0]                                                     # Best compliant path becomes active path
@@ -3015,15 +3030,14 @@ class Agent:
                             if candidate["slo"]["satisfied-count"] == max_satisfied]                                  # Keeps candidates tied on best SLO count
     
                         ranked = sorted(
-                            best_group,
+                            best_group,                        
                             key=lambda candidate: (
-                                self._candidate_dependability(candidate)
-                                if self._candidate_dependability(candidate) is not None
-                                else -1.0,                                                                     # First: historical dependability
-                                -candidate["slo"]["average-normalized-violation"],                             # Second: smaller current violation
-                                candidate["slo"]["current-multi-slo-quality"]                     # 3. Better overall current SLO quality
-                            ),
-                            reverse=True                                                                        # Used by sorting for higher values to come first
+                                *self._candidate_dependability(candidate),          # 1. Highest availability
+                                                                                    # 2. Lowest failure frequency                      
+                                -candidate["slo"]["average-normalized-violation"],   # 3. Lowest SLO violation
+                                candidate["slo"]["current-multi-slo-quality"]       # 4. Highest current SLO quality
+                            ),                  
+                            reverse=True
                         )
     
                         selected = ranked[0]                                                  # Best degraded candidate becomes active
@@ -3062,7 +3076,6 @@ class Agent:
     
                 decisions.append(decision)
     
-    
             # =================================================================================
             # LOAD BALANCE
             # =================================================================================
@@ -3072,13 +3085,12 @@ class Agent:
                 # -------------------------------------------------------------------------
                 if compliant:
                     ranked = sorted(
-                        compliant,
+                        compliant,                    
                         key=lambda candidate: (
-                            self._candidate_dependability(candidate)
-                            if self._candidate_dependability(candidate) is not None
-                            else -1.0,                                                        # Historical dependability 
-                            candidate["slo"]["current-multi-slo-quality"]                     # Current multi-SLO quality
-                        ),
+                            *self._candidate_dependability(candidate),          # 1. Highest availability
+                                                                                # 2. Lowest failure frequency        
+                            candidate["slo"]["current-multi-slo-quality"]       # 3. Highest current SLO quality
+                        ),                
                         reverse=True
                     )
                         
@@ -3104,15 +3116,15 @@ class Agent:
     
                     if degraded:
                         ranked = sorted(
-                            degraded,
+                            degraded,                    
                             key=lambda candidate: (
-                                -candidate["slo"]["average-normalized-violation"],
+                                -candidate["slo"]["average-normalized-violation"],   # 1. Lowest SLO violation
                         
-                                self._candidate_dependability(candidate)
-                                if self._candidate_dependability(candidate) is not None
-                                else -1.0
-                            ),
-                            reverse=True)                                                                 # Rank degraded candidates by lower SLO violation, then historical dependability
+                                *self._candidate_dependability(candidate)           # 2. Highest availability
+                                                                                    # 3. Lowest failure frequency
+                            ),                     
+                            reverse=True
+                        )
     
                         eligible_names = [
                             candidate["name"]
