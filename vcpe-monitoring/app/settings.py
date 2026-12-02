@@ -4,6 +4,8 @@ import json
 import os
 from dataclasses import dataclass, field
 
+LATENCY_BASES = ("rtt", "half_rtt")
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
@@ -20,6 +22,16 @@ def _env_int(name: str, default: int) -> int:
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
     return float(raw) if raw not in (None, "") else default
+
+
+def _env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+    raw = os.getenv(name)
+    if raw in (None, ""):
+        return default
+    value = raw.strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(choices)} (got {raw!r})")
+    return value
 
 
 def _load_wan_map(raw: str | None) -> dict[str, str]:
@@ -49,14 +61,26 @@ class Settings:
 
     wan_link_map: dict[str, str] = field(default_factory=dict)
 
+    # Semantics of the legacy latency_ms/jitter_ms fields consumed by the Agent.
+    # "rtt": round-trip delay (default, never depends on clock synchronization).
+    # "half_rtt": round-trip delay / 2, an approximation of one-way delay.
+    # True one-way delays are only exported in forward_/reverse_delay_ms.
+    latency_basis: str = "rtt"
+
     # STAMP / RFC 8762 base unauthenticated mode.
     stamp_enabled: bool = True
     stamp_port: int = 862
     stamp_reply_wait_ms: int = 1000
     stamp_clock_sync_check: bool = True
     stamp_assume_clock_synced: bool = False
+    # Error estimate advertised when the error bound is not known from chrony
+    # (RFC 4656 4.1.2: multiplier * 2^(scale - 32) seconds).
     stamp_error_scale: int = 10
     stamp_error_multiplier: int = 4
+    # One-way delays are exported only when local + remote clock error <= this bound.
+    stamp_max_one_way_clock_error_ms: float = 1.0
+    # Reflector sessions idle for longer than this are forgotten.
+    stamp_session_idle_sec: float = 120.0
 
     # Passive TCP observation.
     passive_enabled: bool = True
@@ -74,6 +98,15 @@ class Settings:
     iperf_server_bind: str = "0.0.0.0"
 
     run_probe_immediately: bool = True
+    # Minimum pause between two runs of the same job when a run takes longer than
+    # its interval (for example CRITICAL verification windows).
+    run_min_gap_sec: float = 0.2
+
+    # Persist monitoring jobs so that a container restart does not silently stop
+    # all measurements until the Agent reconfigures them.
+    state_dir: str = "/var/lib/vcpe-monitoring"
+    job_persistence_enabled: bool = True
+
     log_level: str = "INFO"
 
     @classmethod
@@ -87,6 +120,7 @@ class Settings:
             influx_token=os.getenv("INFLUX_TOKEN", ""),
             influx_enabled=_env_bool("INFLUX_ENABLED", True),
             wan_link_map=_load_wan_map(os.getenv("WAN_LINK_MAP_JSON")),
+            latency_basis=_env_choice("LATENCY_BASIS", "rtt", LATENCY_BASES),
             stamp_enabled=_env_bool("STAMP_ENABLED", True),
             stamp_port=_env_int("STAMP_PORT", 862),
             stamp_reply_wait_ms=_env_int("STAMP_REPLY_WAIT_MS", 1000),
@@ -94,6 +128,8 @@ class Settings:
             stamp_assume_clock_synced=_env_bool("STAMP_ASSUME_CLOCK_SYNCED", False),
             stamp_error_scale=_env_int("STAMP_ERROR_SCALE", 10),
             stamp_error_multiplier=_env_int("STAMP_ERROR_MULTIPLIER", 4),
+            stamp_max_one_way_clock_error_ms=_env_float("STAMP_MAX_ONE_WAY_CLOCK_ERROR_MS", 1.0),
+            stamp_session_idle_sec=_env_float("STAMP_SESSION_IDLE_SEC", 120.0),
             passive_enabled=_env_bool("PASSIVE_ENABLED", True),
             passive_max_events=_env_int("PASSIVE_MAX_EVENTS", 100_000),
             iperf_port=_env_int("IPERF_PORT", 5201),
@@ -105,5 +141,8 @@ class Settings:
             iperf_server_port=_env_int("IPERF_SERVER_PORT", 5201),
             iperf_server_bind=os.getenv("IPERF_SERVER_BIND", "0.0.0.0"),
             run_probe_immediately=_env_bool("RUN_PROBE_IMMEDIATELY", True),
+            run_min_gap_sec=_env_float("RUN_MIN_GAP_SEC", 0.2),
+            state_dir=os.getenv("MONITORING_STATE_DIR", "/var/lib/vcpe-monitoring"),
+            job_persistence_enabled=_env_bool("JOB_PERSISTENCE_ENABLED", True),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
         )

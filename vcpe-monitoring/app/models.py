@@ -126,6 +126,8 @@ class PassiveSnapshot(BaseModel):
     retransmissions: int = 0
     retransmission_percent: float | None = None
     passive_rtt_ms: float | None = None
+    rtt_samples: int = 0
+    error: str | None = None
 
 
 class MetricSample(BaseModel):
@@ -139,11 +141,18 @@ class MetricSample(BaseModel):
     forward_delay_ms: float | None = None
     reverse_delay_ms: float | None = None
     rtt_ms: float | None = None
+    rtt_min_ms: float | None = None
+    rtt_p95_ms: float | None = None
+    rtt_max_ms: float | None = None
     forward_jitter_ms: float | None = None
     reverse_jitter_ms: float | None = None
     round_trip_loss_percent: float | None = None
     forward_loss_percent: float | None = None
     reverse_loss_percent: float | None = None
+    unattributed_loss_count: int | None = None
+    duplicate_count: int | None = None
+    one_way_valid: bool | None = None
+    clock_error_ms: float | None = None
 
     passive_tcp_packets: int | None = None
     passive_tcp_data_segments: int | None = None
@@ -156,7 +165,13 @@ class MetricSample(BaseModel):
     clock_synchronized: bool | None = None
     measurement_state: str | None = None
     metric_source: str | None = None
+    # Basis of latency_ms/jitter_ms: "rtt" or "half_rtt" (see Settings.latency_basis).
+    latency_basis: str | None = None
+    # True when an iperf3 test ran while the STAMP window was being measured, so delay
+    # and loss may include self-induced load.
+    bandwidth_test_overlap: bool | None = None
 
+    # End of the measurement window (set when the run completes).
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     def has_any_metric(self) -> bool:
@@ -171,6 +186,7 @@ class MetricSample(BaseModel):
                 self.reverse_delay_ms,
                 self.rtt_ms,
                 self.passive_retransmission_percent,
+                self.passive_rtt_ms,
             )
         )
 
@@ -194,6 +210,8 @@ class JobView(BaseModel):
     state: str = "starting"
     started_at: datetime
     run_count: int = 0
+    consecutive_failures: int = 0
+    last_run_at: datetime | None = None
     last_error: str | None = None
     last_sample: MetricSample | None = None
     last_passive: PassiveSnapshot | None = None

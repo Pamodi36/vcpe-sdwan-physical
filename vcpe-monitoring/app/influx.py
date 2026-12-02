@@ -7,9 +7,33 @@ from .settings import Settings
 
 LOG = logging.getLogger(__name__)
 
+# Numeric fields written for every sample when present.
+NUMERIC_FIELDS = (
+    # Legacy contract read by the Agent MetricReader - DO NOT RENAME.
+    "latency_ms", "jitter_ms", "loss_percent", "available_bandwidth_kbps",
+    # Extensions.
+    "forward_delay_ms", "reverse_delay_ms", "rtt_ms",
+    "rtt_min_ms", "rtt_p95_ms", "rtt_max_ms",
+    "forward_jitter_ms", "reverse_jitter_ms",
+    "round_trip_loss_percent", "forward_loss_percent", "reverse_loss_percent",
+    "unattributed_loss_count", "duplicate_count", "clock_error_ms",
+    "passive_tcp_packets", "passive_tcp_data_segments", "passive_retransmissions",
+    "passive_retransmission_percent", "passive_rtt_ms",
+    "active_probe_count", "received_probe_count",
+)
+BOOLEAN_FIELDS = ("clock_synchronized", "one_way_valid", "bandwidth_test_overlap")
+# Descriptive values are fields, NOT tags: a tag whose value changes over time
+# (STABLE -> CRITICAL, stamp -> stamp+iperf3) splits one monitored object into
+# several series, and last() in the Agent then mixes values from different series.
+STRING_FIELDS = ("measurement_state", "metric_source", "latency_basis")
+
 
 class InfluxWriter:
-    """Writes the legacy Agent contract plus optional numeric extension fields."""
+    """Writes the legacy Agent contract plus optional extension fields.
+
+    Series identity (tags) is only the monitored object: flow_id + wan_link for
+    underlay flows, tunnel_id for overlay tunnels.
+    """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -76,33 +100,7 @@ class InfluxWriter:
 
         from influxdb_client import Point, WritePrecision
 
-        point = Point(measurement)
-        for key, value in tags.items():
-            point = point.tag(key, str(value))
-
-        numeric_fields = (
-            # Legacy contract - DO NOT RENAME.
-            "latency_ms", "jitter_ms", "loss_percent", "available_bandwidth_kbps",
-            # Extensions.
-            "forward_delay_ms", "reverse_delay_ms", "rtt_ms",
-            "forward_jitter_ms", "reverse_jitter_ms",
-            "round_trip_loss_percent", "forward_loss_percent", "reverse_loss_percent",
-            "passive_tcp_packets", "passive_tcp_data_segments", "passive_retransmissions",
-            "passive_retransmission_percent", "passive_rtt_ms",
-            "active_probe_count", "received_probe_count",
-        )
-        for field_name in numeric_fields:
-            value = getattr(sample, field_name)
-            if value is not None:
-                point = point.field(field_name, float(value))
-
-        if sample.clock_synchronized is not None:
-            point = point.field("clock_synchronized", bool(sample.clock_synchronized))
-        if sample.measurement_state:
-            point = point.tag("measurement_state", sample.measurement_state)
-        if sample.metric_source:
-            point = point.tag("metric_source", sample.metric_source)
-
+        point = build_point(Point, measurement, tags, sample)
         point = point.time(sample.timestamp, WritePrecision.NS)
         self._write_api.write(
             bucket=self.settings.influx_bucket,
@@ -110,3 +108,23 @@ class InfluxWriter:
             record=point,
         )
         return True
+
+
+def build_point(point_cls, measurement: str, tags: dict[str, str], sample: MetricSample):
+    """Build an InfluxDB point (without timestamp) for one metric sample."""
+    point = point_cls(measurement)
+    for key, value in tags.items():
+        point = point.tag(key, str(value))
+    for field_name in NUMERIC_FIELDS:
+        value = getattr(sample, field_name)
+        if value is not None:
+            point = point.field(field_name, float(value))
+    for field_name in BOOLEAN_FIELDS:
+        value = getattr(sample, field_name)
+        if value is not None:
+            point = point.field(field_name, bool(value))
+    for field_name in STRING_FIELDS:
+        value = getattr(sample, field_name)
+        if value:
+            point = point.field(field_name, str(value))
+    return point

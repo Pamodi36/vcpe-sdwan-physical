@@ -123,8 +123,6 @@ services:
 
     # IMPORTANT:
     # Monitoring must see the real Linux WAN/WireGuard interfaces.
-    # API + OpenTelemetry SDK + OpenTelemetry Collector run inside
-    # this same container; no extra Compose service is added.
     network_mode: host
 
     cap_add:
@@ -155,10 +153,24 @@ services:
       - INFLUX_ENABLED=true
 
       # --------------------------------------------------------
-      # Legacy diagnostic probes used by the original Agent
+      # Metric semantics
+      # latency_ms/jitter_ms read by the Agent: "rtt" (default) or
+      # "half_rtt". They never depend on clock synchronization.
       # --------------------------------------------------------
-      - PING_COUNT=4
-      - PING_PROCESS_TIMEOUT_SEC=10
+      - LATENCY_BASIS=rtt
+
+      # --------------------------------------------------------
+      # STAMP (RFC 8762) sender + stateful reflector on UDP/862
+      # One-way delays are exported only when local + remote clock
+      # error (from chronyc tracking) is below this bound.
+      # --------------------------------------------------------
+      - STAMP_PORT=862
+      - STAMP_REPLY_WAIT_MS=1000
+      - STAMP_MAX_ONE_WAY_CLOCK_ERROR_MS=1.0
+
+      # --------------------------------------------------------
+      # iperf3 client (tests are serialized across jobs)
+      # --------------------------------------------------------
       - IPERF_PORT=5201
       - IPERF_DURATION_SEC=3
       - IPERF_PROCESS_TIMEOUT_SEC=12
@@ -168,29 +180,13 @@ services:
       # Monitoring remains an iperf3 client but must not start a second listener.
       - IPERF_SERVER_ENABLED=false
 
-      # No real TWAMP client/reflector is bundled yet.
-      - TWAMP_COMMAND_TEMPLATE=
+      # --------------------------------------------------------
+      # Job persistence: jobs survive a restart of this container
+      # --------------------------------------------------------
+      - MONITORING_STATE_DIR=/var/lib/vcpe-monitoring
 
-      # --------------------------------------------------------
-      # MEF 105-aligned model (not a formal compliance claim)
-      # --------------------------------------------------------
-      - MEF105_CALCULATION_INTERVAL_SEC=5
-      - MEF105_DELAY_THRESHOLD_MS=80
-      - MEF105_DELAY_VARIATION_THRESHOLD_MS=20
-      - MEF105_LOSS_RATIO_THRESHOLD=0.02
-      - MEF105_RECENT_TCA_LIMIT=200
-
-      # --------------------------------------------------------
-      # OpenTelemetry SDK -> embedded Collector (loopback only)
-      # --------------------------------------------------------
-      - OTEL_ENABLED=true
-      - OTEL_SERVICE_NAME=vcpe-monitoring
-      - OTEL_METRICS_ENDPOINT=http://127.0.0.1:4318/v1/metrics
-      - OTEL_EXPORT_INTERVAL_MS=5000
-      - OTEL_COLLECTOR_HEALTH_URL=http://127.0.0.1:13133/
-      - OTEL_COLLECTOR_CONFIG=/etc/otel/collector-config.yaml
-      - OTEL_COLLECTOR_BINARY=/usr/local/bin/otelcol-contrib
-      - OTEL_COLLECTOR_START_TIMEOUT_SEC=20
+    volumes:
+      - vcpe_monitoring_state:/var/lib/vcpe-monitoring
 
     depends_on:
       - influxdb
@@ -270,6 +266,7 @@ networks:
 # ==============================================================
 volumes:
   vcpe_forwarder_state:
+  vcpe_monitoring_state:
   vcpe_sbi_state:
   influxdb_data:
-  grafana_data:
+  grafana_data:

@@ -30,11 +30,15 @@ class RuleEngine:
     ) -> ProbeDecision:
         violated = _violates(last_sample, slo)
         near = _near_threshold(last_sample, slo, policy.warning_ratio)
+        insufficient = passive.tcp_packets < policy.passive_min_tcp_packets
+        # A retransmission ratio computed on a handful of segments is noise
+        # (1 retransmission out of 10 segments = 10 %); only trust it when the
+        # passive sample is large enough.
         passive_warn = (
-            passive.retransmission_percent is not None
+            not insufficient
+            and passive.retransmission_percent is not None
             and passive.retransmission_percent >= policy.passive_retrans_warning_percent
         )
-        insufficient = passive.tcp_packets < policy.passive_min_tcp_packets
         low_loss_slo = slo.max_loss_percent is not None and slo.max_loss_percent <= 0.5
         compliance_due = low_loss_slo and _due(seconds_since_compliance, policy.compliance_interval_sec)
 

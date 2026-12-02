@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 
 from .settings import Settings
 
@@ -11,9 +12,16 @@ LOG = logging.getLogger(__name__)
 class Iperf3Server:
     """Optional local iperf3 server used by the peer CPE/measurement node."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, log_path: str | Path = "/tmp/vcpe-iperf3-server.log") -> None:
         self.settings = settings
+        self.log_path = Path(log_path)
         self._process: asyncio.subprocess.Process | None = None
+
+    def _log_tail(self, max_chars: int = 500) -> str:
+        try:
+            return self.log_path.read_text(errors="replace")[-max_chars:].strip() or "no output"
+        except OSError:
+            return "no output"
 
     @property
     def running(self) -> bool:
@@ -28,23 +36,25 @@ class Iperf3Server:
             "-s",
             "-p",
             str(self.settings.iperf_server_port),
+            # iperf3 prints a report for every test. Its output must not go to a pipe
+            # that nobody reads: once the pipe buffer is full the server blocks and
+            # every later bandwidth test hangs until the client timeout.
+            "--logfile",
+            str(self.log_path),
         ]
         if self.settings.iperf_server_bind:
             args.extend(["-B", self.settings.iperf_server_bind])
 
         self._process = await asyncio.create_subprocess_exec(
             *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         await asyncio.sleep(0.2)
         if self._process.returncode is not None:
-            stdout, stderr = await self._process.communicate()
+            returncode = self._process.returncode
             self._process = None
-            raise RuntimeError(
-                "iperf3 server failed to start: "
-                + (stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip())
-            )
+            raise RuntimeError(f"iperf3 server failed to start (exit {returncode}): {self._log_tail()}")
         LOG.info("iperf3 server listening on TCP/%s", self.settings.iperf_server_port)
 
     async def stop(self) -> None:

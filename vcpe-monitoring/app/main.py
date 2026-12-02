@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ from .clock_sync import ClockSyncChecker
 from .influx import InfluxWriter
 from .interface_resolver import InterfaceResolutionError, InterfaceResolver
 from .iperf_server import Iperf3Server
+from .job_store import JobStore
 from .jobs import JobManager
 from .models import FlowMonitoringRequest, JobResponse, TunnelMonitoringRequest
 from .passive_tcp import PassiveManager
@@ -32,24 +34,31 @@ async def lifespan(app: FastAPI):
     passive = PassiveManager(enabled=settings.passive_enabled, max_events=settings.passive_max_events)
     stamp_reflector = StampReflector(settings, clock_checker)
     iperf_server = Iperf3Server(settings)
+    store = JobStore(settings.state_dir) if settings.job_persistence_enabled else None
 
     await clock_checker.start()
     await stamp_reflector.start()
     await iperf_server.start()
 
-    manager = JobManager(settings, resolver, writer, passive, clock_checker)
+    manager = JobManager(settings, resolver, writer, passive, clock_checker, store)
     app.state.writer = writer
     app.state.manager = manager
     app.state.clock_checker = clock_checker
     app.state.iperf_server = iperf_server
+    app.state.stamp_reflector = stamp_reflector
+    app.state.passive = passive
 
+    restored = await manager.restore()
     LOG.info(
-        "vcpe-monitoring starting WAN map=%s Influx=%s STAMP=%s iperf3-server=%s passive=%s",
+        "vcpe-monitoring starting WAN map=%s Influx=%s STAMP=%s iperf3-server=%s passive=%s "
+        "latency-basis=%s restored-jobs=%s",
         settings.wan_link_map,
         "enabled" if writer.enabled else "disabled",
-        settings.stamp_enabled,
+        "running" if stamp_reflector.running else ("disabled" if not settings.stamp_enabled else "FAILED"),
         iperf_server.running,
         settings.passive_enabled,
+        settings.latency_basis,
+        restored,
     )
     try:
         yield
@@ -62,7 +71,7 @@ async def lifespan(app: FastAPI):
         writer.close()
 
 
-app = FastAPI(title="SD-WAN CPE Hybrid Monitoring API", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="SD-WAN CPE Hybrid Monitoring API", version="1.2.0", lifespan=lifespan)
 
 
 @app.exception_handler(InterfaceResolutionError)
@@ -70,21 +79,58 @@ async def interface_error_handler(_, exc: InterfaceResolutionError):
     return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 
-@app.get("/health")
-async def health():
+async def _health_report() -> dict:
     manager: JobManager = app.state.manager
     writer: InfluxWriter = app.state.writer
     clock_checker: ClockSyncChecker = app.state.clock_checker
     iperf_server: Iperf3Server = app.state.iperf_server
+    reflector: StampReflector = app.state.stamp_reflector
+    passive: PassiveManager = app.state.passive
+
+    jobs = await manager.counts()
+    # ping() is a blocking HTTP call (up to the client timeout when InfluxDB is down);
+    # running it on the event loop would freeze every STAMP measurement meanwhile.
+    influx_reachable = await asyncio.to_thread(writer.ping)
+    clock = clock_checker.cached_status
+    problems: list[str] = []
+    if settings.stamp_enabled and not reflector.running:
+        problems.append(f"stamp reflector not running: {reflector.last_error or 'unknown error'}")
+    if writer.enabled and influx_reachable is False:
+        problems.append("influxdb unreachable")
+    if not writer.enabled and settings.influx_enabled:
+        problems.append("influxdb writer not configured")
+    if jobs.get("failing"):
+        problems.append(f"{jobs['failing']} monitoring job(s) failing")
+
     return {
-        "status": "healthy",
-        "jobs": await manager.counts(),
+        # "healthy" = process alive and every dependency OK; "degraded" = alive but
+        # measurements are not (fully) reaching the Agent. See "problems".
+        "status": "degraded" if problems else "healthy",
+        "problems": problems,
+        "jobs": jobs,
         "influx_configured": writer.enabled,
-        "influx_reachable": writer.ping(),
-        "clock_synchronized": await clock_checker.synchronized(),
-        "stamp_reflector_port": settings.stamp_port if settings.stamp_enabled else None,
+        "influx_reachable": influx_reachable,
+        "clock_synchronized": clock.synchronized,
+        "clock_error_bound_ms": round(clock.error_bound_s * 1000.0, 6) if clock.error_bound_s is not None else None,
+        "latency_basis": settings.latency_basis,
+        "stamp_reflector_port": settings.stamp_port if reflector.running else None,
+        "stamp_reflector_sessions": reflector.session_count,
         "iperf3_server_port": settings.iperf_server_port if iperf_server.running else None,
+        "passive_interfaces": passive.interfaces(),
     }
+
+
+@app.get("/health")
+async def health():
+    """Liveness: always HTTP 200 while the process runs; details in the body."""
+    return await _health_report()
+
+
+@app.get("/ready")
+async def ready():
+    """Readiness: HTTP 503 while measurements cannot reach the Agent."""
+    report = await _health_report()
+    return JSONResponse(status_code=200 if report["status"] == "healthy" else 503, content=report)
 
 
 @app.get("/api/v1/monitoring/jobs")
