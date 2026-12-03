@@ -2898,6 +2898,11 @@ class Agent:
                     continue
 
                 if state.get("oper-status") != "up":
+                    logging.info("CANDIDATE EXCLUDED: class=%s path=%s status=%s reason=%s",
+                        traffic_class,
+                        wan_name if link_type == "wan-link" else tunnel_name,
+                        state.get("oper-status"),
+                        state.get("metric-reason"))
                     continue                                                         # Exclude DOWN and UNKNOWN paths
         
                 candidates.append({"type": "wan-link","name": wan_name, "state": state })
@@ -2922,6 +2927,11 @@ class Agent:
                         continue
 
                     if state.get("oper-status") != "up":
+                        logging.info("CANDIDATE EXCLUDED: class=%s path=%s status=%s reason=%s",
+                            traffic_class,
+                            wan_name if link_type == "wan-link" else tunnel_name,
+                            state.get("oper-status"),
+                            state.get("metric-reason"))
                         continue                                                           # Exclude DOWN and UNKNOWN paths
         
                     candidates.append({"type": "tunnel", "name": tunnel_name,"state": state})
@@ -2987,6 +2997,14 @@ class Agent:
                 candidate["slo"] = self._evaluate_candidate_slo(
                     candidate["state"],                                 # Current measured metrics
                     policy                                              # Configured SLO thresholds
+                )
+                logging.info(  "CANDIDATE EVALUATION: class=%s path=%s type=%s state=%s dependability=%s slo=%s",
+                    traffic_class,
+                    candidate["name"],
+                    candidate["type"],
+                    candidate["state"],
+                    candidate["dependability"],
+                    candidate["slo"]
                 )
             # =================================================================================
             # Group candidates according to current SLO condition
@@ -3364,6 +3382,20 @@ class Agent:
                         continue
             
                     metric = self.metric_reader.get_flow_metric(flow_id, wan_name)                                     # Read current flow-specific metric for this WAN
+
+                    logging.info(
+                        "UNDERLAY METRIC FROM INFLUXDB: class=%s flow_id=%s wan=%s latency=%s ms jitter=%s ms loss=%s%% bandwidth=%s kbps timestamp=%s field_timestamps=%s reason=%s",
+                        traffic_class,
+                        flow_id,
+                        wan_name,
+                        metric.get("latency_ms"),
+                        metric.get("jitter_ms"),
+                        metric.get("loss_percent"),
+                        metric.get("bandwidth_kbps"),
+                        metric.get("timestamp"),
+                        metric.get("metric_timestamps"),
+                        metric.get("reason")
+                    )
                     flow_state_map[traffic_class][wan_name] = (self._metric_to_candidate_state(wan_name, metric, flow_id))      
             
             elif link_type == "tunnel":  
@@ -3388,6 +3420,16 @@ class Agent:
                         continue                                                       # Avoid duplicate metric lookup
             
                     metric = self.metric_reader.get_tunnel_metric(tunnel_name)
+                    logging.info("OVERLAY METRIC FROM INFLUXDB: tunnel=%s latency=%s ms jitter=%s ms loss=%s%% bandwidth=%s kbps timestamp=%s field_timestamps=%s reason=%s",
+                        tunnel_name,
+                        metric.get("latency_ms"),
+                        metric.get("jitter_ms"),
+                        metric.get("loss_percent"),
+                        metric.get("bandwidth_kbps"),
+                        metric.get("timestamp"),
+                        metric.get("metric_timestamps"),
+                        metric.get("reason")
+                    )
             
                     tunnel_state_map[tunnel_name] = (self._metric_to_candidate_state(tunnel_name, metric))
     
