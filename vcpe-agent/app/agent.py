@@ -52,6 +52,7 @@ class Agent:
         self.pending_steering_decisions = {}                                          # traffic-class & candidate decision waiting for confirmation
         self.steering_confirm_cycles = 3                                              # wait and check whether decision is same for 03 consecutive cycles
         self.severe_violation_percent = 50.0                                          # Threshold for the SLO violation
+        self.min_historical_availability_percent = 90.0                               # Minimum historical availability for LB filtering
 
         self.startup_reconciled = False
         self.startup_reconcile_started = False
@@ -3111,86 +3112,43 @@ class Agent:
             # =================================================================================
             # LOAD BALANCE
             # =================================================================================
-            elif steering_mode == "load-balance":
-                # -------------------------------------------------------------------------
-                # Case 1: Fully compliant candidates exist
-                # -------------------------------------------------------------------------
-                if compliant:
-                    ranked = sorted(
-                        compliant,                    
-                        key=lambda candidate: (
-                            *self._candidate_dependability(candidate),          # 1. Highest availability
-                                                                                # 2. Lowest failure frequency        
-                            candidate["slo"]["current-multi-slo-quality"]       # 3. Highest current SLO quality
-                        ),                
-                        reverse=True
-                    )
-                        
-                    eligible_names = [candidate["name"] for candidate in ranked]               # All fully compliant candidates remain eligible
-    
-                    decision = {
-                        "action": "set-load-balance-policy",
-                        "traffic-class": traffic_class,
-                        "eligible-paths": eligible_names,
-                        "selected-path-type": policy.get("link-type"),
-                        "decision-status": "selected",
-                        "reason": "fully compliant candidates selected for load balancing",
-                        "last-change": now_ts,
-                        "candidate-summary": {
-                            "eligible": eligible_names
-                        }
-                    }
-                # -------------------------------------------------------------------------
-                # Case 2: No fully compliant candidate exists
-                # -------------------------------------------------------------------------
-                else:
-                    degraded = [candidate for candidate in non_severe if not candidate["slo"]["fully-compliant"]]         # Keeps degraded but acceptable paths
-    
-                    if degraded:
-                        ranked = sorted(
-                            degraded,                    
-                            key=lambda candidate: (
-                                -candidate["slo"]["average-normalized-violation"],   # 1. Lowest SLO violation
-                        
-                                *self._candidate_dependability(candidate)           # 2. Highest availability
-                                                                                    # 3. Lowest failure frequency
-                            ),                     
-                            reverse=True
-                        )
-    
-                        eligible_names = [
-                            candidate["name"]
-                            for candidate in ranked
-                        ]
-    
-                        decision = {
-                            "action": "set-load-balance-policy",
-                            "traffic-class": traffic_class,
-                            "eligible-paths": eligible_names,
-                            "selected-path-type": policy.get("link-type"),
-                            "decision-status": "selected",
-                            "reason": "best non-severe degraded candidates selected for load balancing",
-                            "last-change": now_ts,
-                            "candidate-summary": {
-                                "eligible": eligible_names
-                            }
-                        }
-    
-                    else:
-    
-                        decision = {
-                            "action": "set-load-balance-policy",
-                            "traffic-class": traffic_class,
-                            "eligible-paths": [],
-                            "selected-path-type": policy.get("link-type"),
-                            "decision-status": "no-path",
-                            "reason": "no acceptable load-balance candidate is available",
-                            "last-change": now_ts,
-                            "candidate-summary": {
-                                "eligible": []
-                            }
-                        }
-    
+            elif steering_mode == "load-balance":    
+                acceptable = compliant or non_severe                   # Prefer compliant paths; otherwise use non-severe paths
+            
+                eligible = []
+                has_reliable_path = False
+            
+                for candidate in acceptable:
+                    dependability = candidate.get("dependability", {})
+                    availability = dependability.get("observed-availability-percent")
+            
+                    if not dependability.get("history-sufficient") or availability is None:
+                        eligible.append(candidate)                     # Retain paths with unknown history
+            
+                    elif availability >= self.min_historical_availability_percent:
+                        eligible.append(candidate)                     # Retain paths meeting availability threshold
+                        has_reliable_path = True
+            
+                if not has_reliable_path:
+                    eligible = acceptable                              # Bypass filtering if no path meets availability threshold
+            
+                eligible_names = [candidate["name"] for candidate in eligible]
+            
+                decision = {
+                    "action": "set-load-balance-policy",
+                    "traffic-class": traffic_class,
+                    "eligible-paths": eligible_names,
+                    "selected-path-type": policy.get("link-type"),
+                    "decision-status": "selected" if eligible_names else "no-path",
+                    "reason": (
+                        "fully compliant candidates selected for load balancing"
+                        if compliant
+                        else "non-severe degraded candidates selected for load balancing"
+                        if eligible_names
+                        else "no acceptable load-balance candidate is available"),
+                    "last-change": now_ts,
+                    "candidate-summary": {"eligible": eligible_names}
+                }
                 decisions.append(decision)
     
         return decisions                                                                     # Returns all calculated steering decisions
