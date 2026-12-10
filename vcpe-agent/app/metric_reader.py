@@ -282,22 +282,17 @@ class MetricReader:
         # =====================================================================================
         # Mean Time To Repair
         # =====================================================================================
-        mttr = ( sum(down_durations) / len(down_durations)
-            if down_durations
-            else None)
+        mttr = ( sum(down_durations) / len(down_durations) if down_durations else None)
     
         # =====================================================================================
         # Mean Time Between Failures
         # =====================================================================================
-        mtbf = ( mttf + mttr
-            if mttf is not None and mttr is not None
-            else None)
+        mtbf = ( mttf + mttr if mttf is not None and mttr is not None  else None)
     
         # =====================================================================================
         # Observed availability
         # =====================================================================================
-        observed_availability = (
-            total_up_time / observation_seconds
+        observed_availability = (total_up_time / observation_seconds
             if history_sufficient
             else None)
     
