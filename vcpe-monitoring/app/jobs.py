@@ -22,7 +22,7 @@ from .models import (
     TunnelMonitoringRequest,
 )
 from .passive_tcp import PassiveManager
-from .probes import run_icmp, run_iperf3
+from .probes import run_icmp, run_iperf3, run_tcp_connect
 from .rule_engine import RuleEngine
 from .settings import Settings
 from .stamp import run_stamp
@@ -82,6 +82,9 @@ class JobManager:
         self._bandwidth_windows: deque[tuple[float, float]] = deque(maxlen=64)
         # (interface, target) -> (monotonic time, kbps) of the last successful test
         self._bandwidth_cache: dict[tuple[str, str], tuple[float, float]] = {}
+        # job key -> monotonic time until which ICMP is skipped (destination drops
+        # ping but answers TCP, see Settings.flow_tcp_fallback)
+        self._icmp_silent_until: dict[str, float] = {}
 
     @staticmethod
     def flow_key(flow_id: str, wan_link: str) -> str:
@@ -161,6 +164,7 @@ class JobManager:
         """
         async with self._lock:
             handle = self._jobs.pop(key, None)
+        self._icmp_silent_until.pop(key, None)
         if forget and self.store is not None:
             self.store.delete(key)
         if handle is None:
@@ -338,23 +342,54 @@ class JobManager:
             if source_error:
                 errors.append(source_error)
         if active_probe == "icmp":
-            # Gentle pacing for third-party hosts (rate limiting looks like loss).
-            icmp_started = time.monotonic()
-            icmp_result = await run_icmp(
-                request.destination_ip,
-                interface,
-                source_ip=source_ip,
-                count=min(decision.probe_count, self.settings.icmp_max_probe_count),
-                spacing_ms=max(decision.spacing_ms, self.settings.icmp_min_spacing_ms),
-                reply_wait_ms=self.settings.icmp_reply_wait_ms,
-                payload_bytes=self.settings.icmp_payload_bytes,
-                latency_basis=self.settings.latency_basis,
-            )
-            _apply_icmp(sample, icmp_result)
-            sample.bandwidth_test_overlap = self._bandwidth_overlaps(icmp_started, time.monotonic())
-            sources.append("icmp")
-            if icmp_result.error:
-                errors.append(f"icmp: {icmp_result.error}")
+            probe_started = time.monotonic()
+            tcp_capable = is_flow and self.settings.flow_tcp_fallback
+            skip_icmp = tcp_capable and self._icmp_silent_until.get(key, 0.0) > probe_started
+            icmp_result = None
+            if not skip_icmp:
+                # Gentle pacing for third-party hosts (rate limiting looks like loss).
+                icmp_result = await run_icmp(
+                    request.destination_ip,
+                    interface,
+                    source_ip=source_ip,
+                    count=min(decision.probe_count, self.settings.icmp_max_probe_count),
+                    spacing_ms=max(decision.spacing_ms, self.settings.icmp_min_spacing_ms),
+                    reply_wait_ms=self.settings.icmp_reply_wait_ms,
+                    payload_bytes=self.settings.icmp_payload_bytes,
+                    latency_basis=self.settings.latency_basis,
+                )
+            # No echo reply at all: either the host drops ping or the path is down.
+            # TCP connects to the service port tell the two apart.
+            icmp_silent = icmp_result is not None and icmp_result.received == 0 and icmp_result.loss_percent is not None
+            tcp_result = None
+            if tcp_capable and (skip_icmp or icmp_silent):
+                tcp_result = await run_tcp_connect(
+                    request.destination_ip,
+                    self._tcp_probe_port(request),
+                    interface,
+                    source_ip=source_ip,
+                    count=min(decision.probe_count, self.settings.tcp_probe_count),
+                    spacing_ms=max(decision.spacing_ms, self.settings.tcp_probe_spacing_ms),
+                    timeout_ms=self.settings.tcp_connect_timeout_ms,
+                    latency_basis=self.settings.latency_basis,
+                )
+            if tcp_result is not None and (tcp_result.received or icmp_result is None):
+                _apply_probe(sample, tcp_result)
+                sources.append("tcp")
+                if tcp_result.received:
+                    if not skip_icmp:
+                        self._icmp_silent_until[key] = time.monotonic() + self.settings.icmp_recheck_sec
+                else:
+                    self._icmp_silent_until.pop(key, None)  # retry ICMP next window
+                    errors.append(f"tcp: {tcp_result.error}")
+            else:
+                _apply_probe(sample, icmp_result)
+                sources.append("icmp")
+                if icmp_result.error:
+                    errors.append(f"icmp: {icmp_result.error}")
+                if tcp_result is not None and tcp_result.error:
+                    errors.append(f"tcp: {tcp_result.error}")
+            sample.bandwidth_test_overlap = self._bandwidth_overlaps(probe_started, time.monotonic())
         elif active_probe == "stamp":
             stamp_started = time.monotonic()
             stamp_result = await run_stamp(
@@ -465,6 +500,13 @@ class JobManager:
                 return "stamp"
         return None
 
+    def _tcp_probe_port(self, request) -> int:
+        """Destination port of the flow's traffic class when it names one, else 443."""
+        flow_filter = getattr(request, "flow_filter", None)
+        if flow_filter is not None and flow_filter.dst_port and flow_filter.protocol in {"tcp", "any"}:
+            return flow_filter.dst_port
+        return self.settings.tcp_probe_default_port
+
     def _wants_bandwidth(self, request, is_flow: bool) -> bool:
         if "iperf3" in request.probe_tools:
             return True
@@ -563,7 +605,7 @@ def _apply_stamp(sample: MetricSample, result) -> None:
     sample.forward_loss_percent = result.forward_loss_percent
     sample.reverse_loss_percent = result.reverse_loss_percent
     sample.unattributed_loss_count = result.unattributed_loss_count
-    sample.duplicate_count = result.duplicates
+    sample.duplicate_count = getattr(result, "duplicates", 0)
     sample.one_way_valid = result.one_way_valid
     sample.clock_error_ms = result.clock_error_ms
     sample.active_probe_count = result.sent
@@ -571,7 +613,8 @@ def _apply_stamp(sample: MetricSample, result) -> None:
     sample.clock_synchronized = result.clock_synchronized
 
 
-def _apply_icmp(sample: MetricSample, result) -> None:
+def _apply_probe(sample: MetricSample, result) -> None:
+    """Copy an ICMP or TCP-connect result (same fields) into the sample."""
     sample.latency_ms = result.latency_ms
     sample.jitter_ms = result.jitter_ms
     sample.loss_percent = result.loss_percent
@@ -580,7 +623,7 @@ def _apply_icmp(sample: MetricSample, result) -> None:
     sample.rtt_p95_ms = result.rtt_p95_ms
     sample.rtt_max_ms = result.rtt_max_ms
     sample.round_trip_loss_percent = result.loss_percent
-    sample.duplicate_count = result.duplicates
+    sample.duplicate_count = getattr(result, "duplicates", 0)
     sample.active_probe_count = result.sent
     sample.received_probe_count = result.received
 

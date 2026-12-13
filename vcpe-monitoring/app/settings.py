@@ -96,6 +96,17 @@ class Settings:
     icmp_reply_wait_ms: int = 1000
     icmp_payload_bytes: int = 56
 
+    # Hosts that drop ping but serve TCP (e.g. web servers): when a flow's ICMP window
+    # gets no reply at all, the same window is measured with TCP connects to the
+    # flow's destination port (or tcp_probe_default_port). If TCP answers, ICMP is
+    # skipped for that job for icmp_recheck_sec. A dead path fails both: 100 % loss.
+    flow_tcp_fallback: bool = True
+    tcp_probe_default_port: int = 443
+    tcp_probe_count: int = 10
+    tcp_probe_spacing_ms: float = 200.0
+    tcp_connect_timeout_ms: int = 1000
+    icmp_recheck_sec: float = 600.0
+
     # Bandwidth of underlay flows: iperf3 through the flow's WAN towards a host that
     # runs an iperf3 server (normally the peer CPE WAN address), never towards the
     # traffic-class destination. "auto": only when the SLO has min_bandwidth_kbps.
@@ -164,6 +175,12 @@ class Settings:
             icmp_max_probe_count=_env_int("ICMP_MAX_PROBE_COUNT", 100),
             icmp_reply_wait_ms=_env_int("ICMP_REPLY_WAIT_MS", 1000),
             icmp_payload_bytes=_env_int("ICMP_PAYLOAD_BYTES", 56),
+            flow_tcp_fallback=_env_bool("FLOW_TCP_FALLBACK", True),
+            tcp_probe_default_port=_env_int("TCP_PROBE_DEFAULT_PORT", 443),
+            tcp_probe_count=_env_int("TCP_PROBE_COUNT", 10),
+            tcp_probe_spacing_ms=_env_float("TCP_PROBE_SPACING_MS", 200.0),
+            tcp_connect_timeout_ms=_env_int("TCP_CONNECT_TIMEOUT_MS", 1000),
+            icmp_recheck_sec=_env_float("ICMP_RECHECK_SEC", 600.0),
             flow_bandwidth_probes=_env_choice("FLOW_BANDWIDTH_PROBES", "auto", FLOW_BANDWIDTH_MODES),
             bandwidth_targets=_load_ip_map("BANDWIDTH_TARGETS_JSON", os.getenv("BANDWIDTH_TARGETS_JSON")),
             bandwidth_share_sec=_env_float("BANDWIDTH_SHARE_SEC", 30.0),

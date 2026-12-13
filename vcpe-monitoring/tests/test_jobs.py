@@ -301,14 +301,26 @@ def test_stamp_sample_is_written_before_slow_bandwidth_test(monkeypatch):
 
 # --------------------------------------------------------------------------- ICMP / bandwidth
 
-def _patch_probes(monkeypatch, *, iperf_kbps=50_000.0, iperf_delay=0.0):
-    calls = {"icmp": [], "stamp": [], "iperf": []}
+def _patch_probes(monkeypatch, *, iperf_kbps=50_000.0, iperf_delay=0.0, icmp_answers=True, tcp_answers=True):
+    calls = {"icmp": [], "stamp": [], "iperf": [], "tcp": []}
 
     async def fake_icmp(destination, interface, **kwargs):
         calls["icmp"].append((destination, interface, kwargs))
         from app.probes.icmp import IcmpResult
+        if not icmp_answers:
+            return IcmpResult(loss_percent=100.0, sent=kwargs["count"], received=0,
+                              error="no ICMP echo replies received")
         return IcmpResult(latency_ms=20.0, jitter_ms=1.0, loss_percent=0.0, rtt_ms=20.0,
                           sent=kwargs["count"], received=kwargs["count"])
+
+    async def fake_tcp(destination, port, interface, **kwargs):
+        calls["tcp"].append((destination, port, interface, kwargs))
+        from app.probes.tcp import TcpResult
+        if not tcp_answers:
+            return TcpResult(loss_percent=100.0, port=port, sent=kwargs["count"], received=0,
+                             error=f"no answer to TCP connects on port {port}")
+        return TcpResult(latency_ms=12.0, jitter_ms=0.5, loss_percent=0.0, rtt_ms=12.0, port=port,
+                         sent=kwargs["count"], received=kwargs["count"])
 
     async def fake_stamp(destination, interface, **kwargs):
         calls["stamp"].append((destination, interface, kwargs))
@@ -322,6 +334,7 @@ def _patch_probes(monkeypatch, *, iperf_kbps=50_000.0, iperf_delay=0.0):
     monkeypatch.setattr(jobs_module, "run_icmp", fake_icmp)
     monkeypatch.setattr(jobs_module, "run_stamp", fake_stamp)
     monkeypatch.setattr(jobs_module, "run_iperf3", fake_iperf)
+    monkeypatch.setattr(jobs_module, "run_tcp_connect", fake_tcp)
     return calls
 
 
@@ -464,7 +477,7 @@ def test_issues_are_listed_and_summary_line_is_readable(monkeypatch):
     monkeypatch.setattr(jobs_module, "run_icmp", dead_icmp)
 
     async def scenario():
-        manager, writer, _ = _manager(flow_active_probe="icmp")
+        manager, writer, _ = _manager(flow_active_probe="icmp", flow_tcp_fallback=False)
         await manager.start_flow(_flow(destination_ip="8.8.8.8"))
         await _wait_for(lambda: writer.samples)
         issues = await manager.issues()
@@ -477,3 +490,69 @@ def test_issues_are_listed_and_summary_line_is_readable(monkeypatch):
     assert issues[0]["job"] == "flow:257:UPL1" and "no ICMP echo replies" in issues[0]["issue"]
     line = jobs_module._summary(sample)
     assert "loss=100%" in line and "latency=-" in line and "probes=0/" in line
+
+
+def test_host_that_drops_ping_is_measured_with_tcp_connects(monkeypatch):
+    # Lab flow 259: 131.175.187.72 drops ping but answers TCP 443/80. Without the
+    # fallback the Agent saw both WANs at 100 % loss ("down").
+    calls = _patch_probes(monkeypatch, icmp_answers=False, tcp_answers=True)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        await manager.start_flow(_flow(flow_id="259", destination_ip="131.175.187.72"))
+        await _wait_for(lambda: len(writer.samples) >= 3)
+        issues = await manager.issues()
+        await manager.stop_all()
+        return writer.samples, issues
+
+    samples, issues = asyncio.run(scenario())
+    first = samples[0][2]
+    assert first.metric_source == "tcp" and first.loss_percent == 0.0 and first.latency_ms == 12.0
+    assert calls["tcp"][0][:3] == ("131.175.187.72", 443, "ens5")
+    assert calls["tcp"][0][3]["source_ip"] == "203.0.113.10"
+    assert issues == []  # the silent ICMP is expected, not an issue
+    # ICMP ran once; later windows go straight to TCP until icmp_recheck_sec.
+    assert len(calls["icmp"]) == 1 and len(calls["tcp"]) >= 3
+
+
+def test_dead_path_fails_both_probes_and_reports_full_loss(monkeypatch):
+    calls = _patch_probes(monkeypatch, icmp_answers=False, tcp_answers=False)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        await manager.start_flow(_flow(destination_ip="8.8.8.8"))
+        await _wait_for(lambda: len(writer.samples) >= 2)
+        issues = await manager.issues()
+        await manager.stop_all()
+        return writer.samples, issues
+
+    samples, issues = asyncio.run(scenario())
+    assert all(s[2].loss_percent == 100.0 and s[2].metric_source == "icmp" for s in samples)
+    assert "no ICMP echo replies" in issues[0]["issue"] and "no answer to TCP" in issues[0]["issue"]
+    assert len(calls["icmp"]) >= 2  # no TCP-only shortcut while nothing answers
+
+
+def test_tcp_probe_uses_the_traffic_class_port(monkeypatch):
+    calls = _patch_probes(monkeypatch, icmp_answers=False)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        await manager.start_flow(_flow(flow_filter={"protocol": "tcp", "dst_port": 8443}))
+        await _wait_for(lambda: writer.samples)
+        await manager.stop_all()
+
+    asyncio.run(scenario())
+    assert calls["tcp"][0][1] == 8443
+
+
+def test_tcp_fallback_can_be_disabled(monkeypatch):
+    calls = _patch_probes(monkeypatch, icmp_answers=False)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp", flow_tcp_fallback=False)
+        await manager.start_flow(_flow())
+        await _wait_for(lambda: writer.samples)
+        await manager.stop_all()
+
+    asyncio.run(scenario())
+    assert calls["tcp"] == []

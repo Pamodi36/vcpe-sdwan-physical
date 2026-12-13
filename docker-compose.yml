@@ -169,6 +169,9 @@ services:
       - FLOW_ACTIVE_PROBE=icmp
       - ICMP_MIN_SPACING_MS=100
       - ICMP_MAX_PROBE_COUNT=100
+      # Destinations that drop ping (e.g. web servers): fall back to TCP connects
+      # on the traffic-class port (default 443) instead of reporting 100 % loss.
+      - FLOW_TCP_FALLBACK=true
 
       # --------------------------------------------------------
       # Bandwidth of underlay flows (only when the steering policy
