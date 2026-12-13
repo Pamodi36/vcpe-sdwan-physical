@@ -71,7 +71,7 @@ async def lifespan(app: FastAPI):
         writer.close()
 
 
-app = FastAPI(title="SD-WAN CPE Hybrid Monitoring API", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="SD-WAN CPE Hybrid Monitoring API", version="1.3.0", lifespan=lifespan)
 
 
 @app.exception_handler(InterfaceResolutionError)
@@ -108,6 +108,9 @@ async def _health_report() -> dict:
         "status": "degraded" if problems else "healthy",
         "problems": problems,
         "jobs": jobs,
+        # Measurement results worth a look (e.g. a path without replies); they do
+        # not make the service unhealthy.
+        "jobs_with_issues": await manager.issues(),
         "influx_configured": writer.enabled,
         "influx_reachable": influx_reachable,
         "clock_synchronized": clock.synchronized,

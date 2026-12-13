@@ -238,6 +238,7 @@ class _ReplyCollector(asyncio.DatagramProtocol):
         self.send_times = send_times
         self.replies: dict[int, _Reply] = {}
         self.duplicates = 0
+        self.socket_errors: list[str] = []
 
     def datagram_received(self, data: bytes, addr) -> None:
         t4 = time.time()
@@ -251,8 +252,10 @@ class _ReplyCollector(asyncio.DatagramProtocol):
             return
         self.replies[reply.sender_seq] = reply
 
-    def error_received(self, exc: Exception) -> None:  # e.g. ICMP port unreachable
+    def error_received(self, exc: Exception) -> None:  # e.g. "No route to host"
         LOG.debug("STAMP socket error: %s", exc)
+        if len(self.socket_errors) < 3:
+            self.socket_errors.append(str(exc))
 
 
 async def run_stamp(
@@ -263,7 +266,13 @@ async def run_stamp(
     clock_checker: ClockSyncChecker,
     count: int,
     spacing_ms: float,
+    source_ip: str | None = None,
 ) -> StampResult:
+    """Run one STAMP train out of ``interface``.
+
+    For a WAN, pass its IPv4 address as ``source_ip``: only the Forwarder's
+    source rule routes a non-management WAN (see probes/icmp.py).
+    """
     if count <= 0:
         return StampResult(error="STAMP probe count must be > 0")
 
@@ -273,10 +282,14 @@ async def run_stamp(
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 255)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\x00")
-        sock.bind(("0.0.0.0", 0))
     except OSError as exc:
         sock.close()
         return StampResult(sent=0, received=0, error=f"SO_BINDTODEVICE({interface}) failed: {exc}")
+    try:
+        sock.bind((source_ip or "0.0.0.0", 0))
+    except OSError as exc:
+        sock.close()
+        return StampResult(sent=0, received=0, error=f"cannot bind STAMP socket to {source_ip or '0.0.0.0'} on {interface}: {exc}")
 
     loop = asyncio.get_running_loop()
     send_times: dict[int, float] = {}
@@ -313,7 +326,7 @@ async def run_stamp(
     finally:
         transport.close()
 
-    return _calculate_stamp_result(
+    result = _calculate_stamp_result(
         count,
         dict(collector.replies),
         local_clock,
@@ -321,6 +334,10 @@ async def run_stamp(
         max_one_way_error_ms=settings.stamp_max_one_way_clock_error_ms,
         duplicates=collector.duplicates,
     )
+    if result.error and collector.socket_errors:
+        # Tells "the path is broken" (no route, unreachable) apart from "no reflector".
+        result.error += f" (socket error: {collector.socket_errors[0]})"
+    return result
 
 
 def parse_reflected_packet(data: bytes, t4: float, send_times: dict[int, float]) -> _Reply | None:

@@ -47,3 +47,10 @@ def test_stable_when_sample_sufficient_and_far_from_threshold():
     sample = MetricSample(latency_ms=10.0, loss_percent=0.0)
     passive = PassiveSnapshot(tcp_packets=1000)
     assert _decide(passive=passive, sample=sample, slo=SLOPolicy(max_latency_ms=100.0)).state == "STABLE"
+
+
+def test_zero_loss_slo_does_not_keep_healthy_path_in_warning():
+    # Regression: "0 >= 0.8 * 0" made every sample "near threshold" with max_loss 0.
+    sample = MetricSample(latency_ms=10.0, loss_percent=0.0)
+    passive = PassiveSnapshot(tcp_packets=1000)
+    assert _decide(passive=passive, sample=sample, slo=SLOPolicy(max_loss_percent=0.0)).state != "WARNING"

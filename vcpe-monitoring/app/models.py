@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 
-ProbeTool = Literal["passive", "stamp", "iperf3"]
+ProbeTool = Literal["passive", "stamp", "icmp", "iperf3"]
 
 
 class FlowFilter(BaseModel):

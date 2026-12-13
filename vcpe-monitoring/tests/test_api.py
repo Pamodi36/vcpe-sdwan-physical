@@ -86,7 +86,10 @@ class _Manager:
         self.failing = failing
 
     async def counts(self):
-        return {"total": 2, "flows": 1, "tunnels": 1, "failing": self.failing}
+        return {"total": 2, "flows": 1, "tunnels": 1, "failing": self.failing, "with_issues": 0}
+
+    async def issues(self):
+        return []
 
 
 def _wire(main, *, writer=None, reflector=None, failing=0):

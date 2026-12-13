@@ -118,6 +118,18 @@ def test_loopback_without_loss(reflector):
     assert result.one_way_valid is False  # clock state unknown in the test
 
 
+def test_sender_bound_to_source_address(reflector):
+    # Flow probes are bound to the WAN address (Forwarder source-policy routing).
+    settings, checker = _sender_settings(reflector.settings.stamp_port)
+    ok = asyncio.run(run_stamp("127.0.0.1", "lo", settings=settings, clock_checker=checker,
+                               count=10, spacing_ms=1.0, source_ip="127.0.0.1"))
+    assert ok.error is None and ok.received == 10
+    foreign = asyncio.run(run_stamp("127.0.0.1", "lo", settings=settings, clock_checker=checker,
+                                    count=3, spacing_ms=1.0, source_ip="192.0.2.55"))
+    assert foreign.sent == 0 and foreign.loss_percent is None
+    assert "cannot bind STAMP socket to 192.0.2.55 on lo" in foreign.error
+
+
 def test_loopback_loss_accounting_matches_ground_truth(reflector):
     forward_drop = {3, 10, 11, 40}
     reverse_drop = {5, 20}
@@ -192,3 +204,12 @@ def test_no_phantom_loss_at_default_spacings(reflector):
         sent += result.sent
         received += result.received
     assert received == sent == 50
+
+
+def test_socket_errors_are_reported_with_the_loss():
+    # "No route to host" on a broken tunnel must not look like a missing reflector.
+    from app.stamp import _ReplyCollector
+
+    collector = _ReplyCollector("10.200.12.2", 3, {})
+    collector.error_received(OSError(113, "No route to host"))
+    assert collector.socket_errors == ["[Errno 113] No route to host"]

@@ -52,6 +52,8 @@ class FakePassive:
 
 
 def _manager(store=None, **settings_kwargs) -> tuple[JobManager, FakeWriter, FakePassive]:
+    # The generic job tests below patch run_stamp; ICMP selection is tested separately.
+    settings_kwargs.setdefault("flow_active_probe", "stamp")
     settings = Settings(stamp_clock_sync_check=False, run_min_gap_sec=0.01, **settings_kwargs)
     writer = FakeWriter()
     passive = FakePassive()
@@ -295,3 +297,183 @@ def test_stamp_sample_is_written_before_slow_bandwidth_test(monkeypatch):
     assert bandwidth_point.latency_ms is None and bandwidth_point.metric_source == "iperf3"
     assert view.last_sample.available_bandwidth_kbps == 42_000.0
     assert view.last_sample.latency_ms == 12.0
+
+
+# --------------------------------------------------------------------------- ICMP / bandwidth
+
+def _patch_probes(monkeypatch, *, iperf_kbps=50_000.0, iperf_delay=0.0):
+    calls = {"icmp": [], "stamp": [], "iperf": []}
+
+    async def fake_icmp(destination, interface, **kwargs):
+        calls["icmp"].append((destination, interface, kwargs))
+        from app.probes.icmp import IcmpResult
+        return IcmpResult(latency_ms=20.0, jitter_ms=1.0, loss_percent=0.0, rtt_ms=20.0,
+                          sent=kwargs["count"], received=kwargs["count"])
+
+    async def fake_stamp(destination, interface, **kwargs):
+        calls["stamp"].append((destination, interface, kwargs))
+        return _ok_stamp()
+
+    async def fake_iperf(target, interface, source_ip, **kwargs):
+        calls["iperf"].append((target, interface))
+        await asyncio.sleep(iperf_delay)
+        return IperfResult(iperf_kbps)
+
+    monkeypatch.setattr(jobs_module, "run_icmp", fake_icmp)
+    monkeypatch.setattr(jobs_module, "run_stamp", fake_stamp)
+    monkeypatch.setattr(jobs_module, "run_iperf3", fake_iperf)
+    return calls
+
+
+def test_underlay_flow_uses_icmp_towards_real_destination(monkeypatch):
+    # Pamodi's lab classes: flow 260 -> 8.8.8.8/32. 8.8.8.8 never answers STAMP.
+    calls = _patch_probes(monkeypatch)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        await manager.start_flow(_flow(flow_id="260", destination_ip="8.8.8.8", probe_tools=["passive", "stamp"]))
+        await manager.start_tunnel(_tunnel(probe_tools=["stamp"]))
+        await _wait_for(lambda: len(writer.samples) >= 2)
+        await manager.stop_all()
+        return writer.samples
+
+    samples = asyncio.run(scenario())
+    assert calls["icmp"][0][:2] == ("8.8.8.8", "ens5")
+    # The WAN source address selects the Forwarder's per-WAN routing table.
+    assert calls["icmp"][0][2]["source_ip"] == "203.0.113.10"
+    assert [c[0] for c in calls["stamp"]] == ["10.200.0.2"]  # tunnels keep STAMP
+    assert calls["stamp"][0][2]["source_ip"] is None  # a tunnel needs no source rule
+    flow_sample = next(s for kind, _, s in samples if kind == "flow")
+    assert flow_sample.metric_source.startswith("icmp")
+    assert flow_sample.latency_ms == 20.0 and flow_sample.loss_percent == 0.0
+
+
+def test_icmp_windows_are_paced_for_internet_hosts(monkeypatch):
+    calls = _patch_probes(monkeypatch)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp", icmp_max_probe_count=100, icmp_min_spacing_ms=100)
+        # A violated SLO puts the job in CRITICAL: 2000 probes at 5 ms for STAMP.
+        await manager.start_flow(_flow(destination_ip="8.8.8.8", slo={"max_latency_ms": 5}))
+        await _wait_for(lambda: len(calls["icmp"]) >= 2)
+        await manager.stop_all()
+
+    asyncio.run(scenario())
+    critical = calls["icmp"][1][2]
+    assert critical["count"] == 100 and critical["spacing_ms"] == 100
+
+
+def test_flow_bandwidth_goes_to_peer_cpe_not_to_destination(monkeypatch):
+    calls = _patch_probes(monkeypatch)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp", bandwidth_targets={"UPL1": "192.0.2.20"})
+        await manager.start_flow(_flow(destination_ip="8.8.8.8", slo={"min_bandwidth_kbps": 15000}))
+        await _wait_for(lambda: calls["iperf"])
+        await _wait_for(lambda: any(s.available_bandwidth_kbps for _, _, s in writer.samples))
+        await manager.stop_all()
+
+    asyncio.run(scenario())
+    assert calls["iperf"][0] == ("192.0.2.20", "ens5")
+
+
+def test_flow_bandwidth_without_target_is_reported_not_sent_to_internet(monkeypatch):
+    calls = _patch_probes(monkeypatch)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        await manager.start_flow(_flow(destination_ip="8.8.8.8", slo={"min_bandwidth_kbps": 15000}))
+        await _wait_for(lambda: writer.samples)
+        view = (await manager.list_jobs())[0]
+        await manager.stop_all()
+        return view
+
+    view = asyncio.run(scenario())
+    assert calls["iperf"] == []
+    assert "BANDWIDTH_TARGETS_JSON" in view.last_error
+
+
+def test_flows_on_same_wan_share_one_bandwidth_test(monkeypatch):
+    # Flows 259 and 260 both use UPL1: one iperf3 test serves both.
+    calls = _patch_probes(monkeypatch, iperf_delay=0.2)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp", bandwidth_targets={"default": "192.0.2.20"})
+        for flow_id in ("259", "260"):
+            await manager.start_flow(_flow(flow_id=flow_id, destination_ip="8.8.8.8", slo={"min_bandwidth_kbps": 1}))
+        await _wait_for(lambda: sum(1 for _, _, s in writer.samples if s.metric_source and "iperf3" in s.metric_source) >= 2)
+        await manager.stop_all()
+        return [s.metric_source for _, _, s in writer.samples if s.metric_source and "iperf3" in s.metric_source]
+
+    sources = asyncio.run(scenario())
+    assert len(calls["iperf"]) == 1
+    assert "iperf3-shared" in sources
+
+
+def test_flow_active_probe_stamp_keeps_previous_behaviour(monkeypatch):
+    calls = _patch_probes(monkeypatch)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="stamp")
+        await manager.start_flow(_flow(destination_ip="192.0.2.20"))
+        await _wait_for(lambda: writer.samples)
+        await manager.stop_all()
+
+    asyncio.run(scenario())
+    assert calls["icmp"] == [] and calls["stamp"]
+
+
+def test_flow_probe_without_wan_address_runs_unbound_and_reports_why(monkeypatch):
+    calls = _patch_probes(monkeypatch)
+
+    async def no_address(interface):
+        raise RuntimeError(f"interface {interface} has no IPv4 address")
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        manager.resolver.get_ipv4_address = no_address
+        await manager.start_flow(_flow(destination_ip="8.8.8.8", wan_link="UPL2"))
+        await _wait_for(lambda: writer.samples)
+        issues = await manager.issues()
+        await manager.stop_all()
+        return issues
+
+    issues = asyncio.run(scenario())
+    assert calls["icmp"][0][1] == "ens6" and calls["icmp"][0][2]["source_ip"] is None
+    assert "source address of ens6" in issues[0]["issue"]
+
+
+def test_flow_stamp_probe_also_uses_the_wan_source(monkeypatch):
+    calls = _patch_probes(monkeypatch)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="stamp")
+        await manager.start_flow(_flow(destination_ip="192.0.2.20"))
+        await _wait_for(lambda: writer.samples)
+        await manager.stop_all()
+
+    asyncio.run(scenario())
+    assert calls["stamp"][0][2]["source_ip"] == "203.0.113.10"
+
+
+def test_issues_are_listed_and_summary_line_is_readable(monkeypatch):
+    async def dead_icmp(destination, interface, **kwargs):
+        from app.probes.icmp import IcmpResult
+        return IcmpResult(loss_percent=100.0, sent=kwargs["count"], received=0, error="no ICMP echo replies received")
+
+    monkeypatch.setattr(jobs_module, "run_icmp", dead_icmp)
+
+    async def scenario():
+        manager, writer, _ = _manager(flow_active_probe="icmp")
+        await manager.start_flow(_flow(destination_ip="8.8.8.8"))
+        await _wait_for(lambda: writer.samples)
+        issues = await manager.issues()
+        counts = await manager.counts()
+        await manager.stop_all()
+        return issues, counts, writer.samples[0][2]
+
+    issues, counts, sample = asyncio.run(scenario())
+    assert counts["with_issues"] == 1
+    assert issues[0]["job"] == "flow:257:UPL1" and "no ICMP echo replies" in issues[0]["issue"]
+    line = jobs_module._summary(sample)
+    assert "loss=100%" in line and "latency=-" in line and "probes=0/" in line

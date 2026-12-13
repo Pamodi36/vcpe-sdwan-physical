@@ -160,6 +160,26 @@ services:
       - LATENCY_BASIS=rtt
 
       # --------------------------------------------------------
+      # Underlay flows (traffic classes towards Internet hosts such
+      # as 8.8.8.8) are measured with ICMP echo towards the real
+      # destination: those hosts never answer STAMP. Tunnels keep
+      # STAMP towards the peer CPE. ICMP is paced gently because
+      # public servers rate-limit echo replies (false loss).
+      # --------------------------------------------------------
+      - FLOW_ACTIVE_PROBE=icmp
+      - ICMP_MIN_SPACING_MS=100
+      - ICMP_MAX_PROBE_COUNT=100
+
+      # --------------------------------------------------------
+      # Bandwidth of underlay flows (only when the steering policy
+      # has min-bandwidth-kbps): iperf3 through the WAN towards the
+      # peer CPE WAN address, set per CPE in .env, e.g.
+      # BANDWIDTH_TARGETS_JSON={"UPL1":"<peer UPL1 IP>","UPL2":"<peer UPL2 IP>"}
+      # --------------------------------------------------------
+      - FLOW_BANDWIDTH_PROBES=auto
+      - 'BANDWIDTH_TARGETS_JSON=${BANDWIDTH_TARGETS_JSON:-}'
+
+      # --------------------------------------------------------
       # STAMP (RFC 8762) sender + stateful reflector on UDP/862
       # One-way delays are exported only when local + remote clock
       # error (from chronyc tracking) is below this bound.
@@ -269,4 +289,4 @@ volumes:
   vcpe_monitoring_state:
   vcpe_sbi_state:
   influxdb_data:
-  grafana_data:
+  grafana_data:

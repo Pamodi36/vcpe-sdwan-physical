@@ -15,7 +15,7 @@ class ProbeDecision:
 
 
 class RuleEngine:
-    """Deterministic hybrid passive + STAMP + iperf3 policy."""
+    """Deterministic hybrid passive + active probe (STAMP/ICMP) + iperf3 policy."""
 
     def decide(
         self,
@@ -60,7 +60,7 @@ class RuleEngine:
                 run_bandwidth=iperf_requested and _due(
                     seconds_since_bandwidth, policy.bandwidth_critical_interval_sec
                 ),
-                reason="SLO violation or strong passive retransmission signal; verify with a paced STAMP window",
+                reason="SLO violation or strong passive retransmission signal; verify with a paced active-probe window",
             )
 
         if compliance_due:
@@ -94,7 +94,7 @@ class RuleEngine:
                 run_bandwidth=iperf_requested and _due(
                     seconds_since_bandwidth, policy.bandwidth_interval_sec
                 ),
-                reason="passive sample is insufficient; active STAMP probes fill the measurement gap",
+                reason="passive sample is insufficient; active probes fill the measurement gap",
             )
 
         return ProbeDecision(
@@ -133,11 +133,11 @@ def _violates(sample: MetricSample | None, slo: SLOPolicy) -> bool:
 def _near_threshold(sample: MetricSample | None, slo: SLOPolicy, ratio: float) -> bool:
     if sample is None:
         return False
-    if slo.max_latency_ms is not None and sample.latency_ms is not None and sample.latency_ms >= ratio * slo.max_latency_ms:
+    if _approaching(sample.latency_ms, slo.max_latency_ms, ratio):
         return True
-    if slo.max_jitter_ms is not None and sample.jitter_ms is not None and sample.jitter_ms >= ratio * slo.max_jitter_ms:
+    if _approaching(sample.jitter_ms, slo.max_jitter_ms, ratio):
         return True
-    if slo.max_loss_percent is not None and sample.loss_percent is not None and sample.loss_percent >= ratio * slo.max_loss_percent:
+    if _approaching(sample.loss_percent, slo.max_loss_percent, ratio):
         return True
     if (
         slo.min_bandwidth_kbps is not None
@@ -146,3 +146,11 @@ def _near_threshold(sample: MetricSample | None, slo: SLOPolicy, ratio: float) -
     ):
         return True
     return False
+
+
+def _approaching(value: float | None, maximum: float | None, ratio: float) -> bool:
+    # With a zero maximum (e.g. max_loss_percent = 0) any value above it is already
+    # a violation; "0 >= 0.8 * 0" must not keep a healthy path in WARNING forever.
+    if value is None or maximum is None or maximum <= 0:
+        return False
+    return value >= ratio * maximum

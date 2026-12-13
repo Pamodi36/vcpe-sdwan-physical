@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from dataclasses import dataclass, field
 
 LATENCY_BASES = ("rtt", "half_rtt")
+FLOW_ACTIVE_PROBES = ("icmp", "stamp")
+FLOW_BANDWIDTH_MODES = ("auto", "never")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -32,6 +35,21 @@ def _env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
     if value not in choices:
         raise ValueError(f"{name} must be one of {', '.join(choices)} (got {raw!r})")
     return value
+
+
+def _load_ip_map(name: str, raw: str | None) -> dict[str, str]:
+    """JSON object {"<logical WAN>": "<IPv4/IPv6 address>"}; empty when unset."""
+    if not raw or not raw.strip():
+        return {}
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    result: dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            raise ValueError(f"{name} keys and values must be strings")
+        result[key] = str(ipaddress.ip_address(item.strip()))
+    return result
 
 
 def _load_wan_map(raw: str | None) -> dict[str, str]:
@@ -66,6 +84,26 @@ class Settings:
     # "half_rtt": round-trip delay / 2, an approximation of one-way delay.
     # True one-way delays are only exported in forward_/reverse_delay_ms.
     latency_basis: str = "rtt"
+
+    # Active probe for underlay flow jobs. Underlay traffic classes target Internet
+    # hosts (8.8.8.8, ...) that answer ICMP echo but never STAMP, so "icmp" measures
+    # towards the real destination. "stamp" restores the previous behaviour.
+    flow_active_probe: str = "icmp"
+    # ICMP towards third-party hosts is paced gently: routers and public servers
+    # rate-limit echo replies, which would show up as false loss.
+    icmp_min_spacing_ms: float = 100.0
+    icmp_max_probe_count: int = 100
+    icmp_reply_wait_ms: int = 1000
+    icmp_payload_bytes: int = 56
+
+    # Bandwidth of underlay flows: iperf3 through the flow's WAN towards a host that
+    # runs an iperf3 server (normally the peer CPE WAN address), never towards the
+    # traffic-class destination. "auto": only when the SLO has min_bandwidth_kbps.
+    flow_bandwidth_probes: str = "auto"
+    bandwidth_targets: dict[str, str] = field(default_factory=dict)
+    # A bandwidth result is shared by all jobs on the same interface and target
+    # for this many seconds (two flows on UPL1 do not run two iperf3 tests).
+    bandwidth_share_sec: float = 30.0
 
     # STAMP / RFC 8762 base unauthenticated mode.
     stamp_enabled: bool = True
@@ -121,6 +159,14 @@ class Settings:
             influx_enabled=_env_bool("INFLUX_ENABLED", True),
             wan_link_map=_load_wan_map(os.getenv("WAN_LINK_MAP_JSON")),
             latency_basis=_env_choice("LATENCY_BASIS", "rtt", LATENCY_BASES),
+            flow_active_probe=_env_choice("FLOW_ACTIVE_PROBE", "icmp", FLOW_ACTIVE_PROBES),
+            icmp_min_spacing_ms=_env_float("ICMP_MIN_SPACING_MS", 100.0),
+            icmp_max_probe_count=_env_int("ICMP_MAX_PROBE_COUNT", 100),
+            icmp_reply_wait_ms=_env_int("ICMP_REPLY_WAIT_MS", 1000),
+            icmp_payload_bytes=_env_int("ICMP_PAYLOAD_BYTES", 56),
+            flow_bandwidth_probes=_env_choice("FLOW_BANDWIDTH_PROBES", "auto", FLOW_BANDWIDTH_MODES),
+            bandwidth_targets=_load_ip_map("BANDWIDTH_TARGETS_JSON", os.getenv("BANDWIDTH_TARGETS_JSON")),
+            bandwidth_share_sec=_env_float("BANDWIDTH_SHARE_SEC", 30.0),
             stamp_enabled=_env_bool("STAMP_ENABLED", True),
             stamp_port=_env_int("STAMP_PORT", 862),
             stamp_reply_wait_ms=_env_int("STAMP_REPLY_WAIT_MS", 1000),

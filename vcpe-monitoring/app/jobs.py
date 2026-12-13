@@ -22,7 +22,7 @@ from .models import (
     TunnelMonitoringRequest,
 )
 from .passive_tcp import PassiveManager
-from .probes import run_iperf3
+from .probes import run_icmp, run_iperf3
 from .rule_engine import RuleEngine
 from .settings import Settings
 from .stamp import run_stamp
@@ -80,6 +80,8 @@ class JobManager:
         self._bandwidth_lock = asyncio.Lock()
         self._bandwidth_running_since: float | None = None
         self._bandwidth_windows: deque[tuple[float, float]] = deque(maxlen=64)
+        # (interface, target) -> (monotonic time, kbps) of the last successful test
+        self._bandwidth_cache: dict[tuple[str, str], tuple[float, float]] = {}
 
     @staticmethod
     def flow_key(flow_id: str, wan_link: str) -> str:
@@ -212,7 +214,17 @@ class JobManager:
             "flows": sum(handle.job_type == "flow" for handle in handles),
             "tunnels": sum(handle.job_type == "tunnel" for handle in handles),
             "failing": sum(handle.state == "error" for handle in handles),
+            "with_issues": sum(bool(handle.last_error) for handle in handles),
         }
+
+    async def issues(self, limit: int = 20) -> list[dict[str, str | None]]:
+        """Jobs whose last run reported a problem (path down, target missing, ...)."""
+        async with self._lock:
+            handles = [handle for handle in self._jobs.values() if handle.last_error]
+        return [
+            {"job": handle.key, "state": handle.state, "issue": handle.last_error}
+            for handle in sorted(handles, key=lambda item: item.key)[:limit]
+        ]
 
     def _view(self, handle: JobHandle) -> JobView:
         return JobView(
@@ -303,7 +315,7 @@ class JobManager:
             policy=request.adaptive,
             seconds_since_compliance=None if last_compliance is None else now_mono - last_compliance,
             seconds_since_bandwidth=None if last_bandwidth is None else now_mono - last_bandwidth,
-            iperf_requested="iperf3" in request.probe_tools,
+            iperf_requested=self._wants_bandwidth(request, is_flow),
         )
 
         sample = MetricSample(
@@ -317,7 +329,33 @@ class JobManager:
         )
         sources: list[str] = []
 
-        if "stamp" in request.probe_tools and self.settings.stamp_enabled:
+        active_probe = self._active_probe(request, is_flow)
+        # A flow probe must leave with the WAN's own address: only the Forwarder's
+        # source rule routes a non-management WAN (ens6). Tunnels need no source.
+        source_ip = None
+        if active_probe and is_flow:
+            source_ip, source_error = await self._wan_source_ip(interface)
+            if source_error:
+                errors.append(source_error)
+        if active_probe == "icmp":
+            # Gentle pacing for third-party hosts (rate limiting looks like loss).
+            icmp_started = time.monotonic()
+            icmp_result = await run_icmp(
+                request.destination_ip,
+                interface,
+                source_ip=source_ip,
+                count=min(decision.probe_count, self.settings.icmp_max_probe_count),
+                spacing_ms=max(decision.spacing_ms, self.settings.icmp_min_spacing_ms),
+                reply_wait_ms=self.settings.icmp_reply_wait_ms,
+                payload_bytes=self.settings.icmp_payload_bytes,
+                latency_basis=self.settings.latency_basis,
+            )
+            _apply_icmp(sample, icmp_result)
+            sample.bandwidth_test_overlap = self._bandwidth_overlaps(icmp_started, time.monotonic())
+            sources.append("icmp")
+            if icmp_result.error:
+                errors.append(f"icmp: {icmp_result.error}")
+        elif active_probe == "stamp":
             stamp_started = time.monotonic()
             stamp_result = await run_stamp(
                 request.destination_ip,
@@ -326,6 +364,7 @@ class JobManager:
                 clock_checker=self.clock_checker,
                 count=decision.probe_count,
                 spacing_ms=decision.spacing_ms,
+                source_ip=source_ip,
             )
             _apply_stamp(sample, stamp_result)
             sample.bandwidth_test_overlap = self._bandwidth_overlaps(stamp_started, time.monotonic())
@@ -334,8 +373,8 @@ class JobManager:
                 errors.append(f"stamp: {stamp_result.error}")
 
         # Passive RTT is an operational fallback (same basis as latency_ms). TCP
-        # retransmissions are not converted into packet loss; STAMP remains the
-        # active loss measurement source.
+        # retransmissions are not converted into packet loss; the active probe
+        # (STAMP or ICMP) remains the loss measurement source.
         if sample.latency_ms is None and passive.passive_rtt_ms is not None:
             scale = 0.5 if self.settings.latency_basis == "half_rtt" else 1.0
             sample.latency_ms = round(passive.passive_rtt_ms * scale, 3)
@@ -355,41 +394,30 @@ class JobManager:
         # written as its own point.
         ran_bandwidth = False
         if decision.run_bandwidth:
+            ran_bandwidth = True
+            target = self._bandwidth_target(request, is_flow)
             bandwidth = MetricSample(
                 measurement_state=decision.state,
                 metric_source="iperf3",
                 latency_basis=self.settings.latency_basis,
             )
-            target = request.bandwidth_destination_ip or request.destination_ip
-            async with self._bandwidth_lock:
-                self._bandwidth_running_since = time.monotonic()
-                try:
-                    source_ip = await self.resolver.get_ipv4_address(interface)
-                    iperf_result = await run_iperf3(
-                        target,
-                        interface,
-                        source_ip,
-                        port=self.settings.iperf_port,
-                        duration_sec=self.settings.iperf_duration_sec,
-                        timeout_sec=self.settings.iperf_process_timeout_sec,
-                        bind_device=self.settings.iperf_bind_device,
-                        parallel_streams=self.settings.iperf_parallel_streams,
-                    )
-                    bandwidth.available_bandwidth_kbps = iperf_result.available_bandwidth_kbps
-                    if iperf_result.error:
-                        errors.append(f"iperf3: {iperf_result.error}")
-                except Exception as exc:
-                    errors.append(f"iperf3: {exc}")
-                finally:
-                    self._bandwidth_windows.append((self._bandwidth_running_since, time.monotonic()))
-                    self._bandwidth_running_since = None
-                    ran_bandwidth = True
+            if target is None:
+                errors.append(
+                    f"iperf3: no bandwidth target for WAN {getattr(request, 'wan_link', '?')}; "
+                    "set BANDWIDTH_TARGETS_JSON (e.g. the peer CPE WAN address)"
+                )
+            else:
+                bandwidth.available_bandwidth_kbps, shared, error = await self._measure_bandwidth(interface, target)
+                if shared:
+                    bandwidth.metric_source = "iperf3-shared"
+                if error:
+                    errors.append(f"iperf3: {error}")
             if bandwidth.available_bandwidth_kbps is not None:
                 bandwidth.timestamp = datetime.now(timezone.utc)
                 errors.extend(await self._write(key, request, bandwidth, is_flow=is_flow))
                 wrote_any = True
                 sample.available_bandwidth_kbps = bandwidth.available_bandwidth_kbps
-                sample.metric_source = "+".join(dict.fromkeys([*sources, "iperf3"]))
+                sample.metric_source = "+".join(dict.fromkeys([*sources, bandwidth.metric_source]))
             elif last_sample is not None:
                 # Keep showing the previous bandwidth estimate in the job view.
                 sample.available_bandwidth_kbps = last_sample.available_bandwidth_kbps
@@ -414,10 +442,90 @@ class JobManager:
                 if ran_bandwidth:
                     handle.last_bandwidth_mono = time.monotonic()
 
+        summary = _summary(sample)
         if errors:
-            LOG.warning("Monitoring job %s completed with issues: %s", key, "; ".join(errors))
+            LOG.warning("Monitoring job %s %s | issues: %s", key, summary, "; ".join(errors))
         else:
-            LOG.info("Monitoring job %s wrote sample %s", key, sample.model_dump(mode="json"))
+            LOG.info("Monitoring job %s %s", key, summary)
+        LOG.debug("Monitoring job %s sample %s", key, sample.model_dump(mode="json"))
+
+    def _active_probe(self, request, is_flow: bool) -> str | None:
+        """Active probe of a job: ICMP for underlay flows (by default), STAMP otherwise.
+
+        The Agent asks for "stamp" without knowing whether the destination runs a
+        STAMP reflector; underlay destinations are Internet hosts that do not.
+        """
+        tools = request.probe_tools
+        if "icmp" in tools:
+            return "icmp"
+        if "stamp" in tools:
+            if is_flow and self.settings.flow_active_probe == "icmp":
+                return "icmp"
+            if self.settings.stamp_enabled:
+                return "stamp"
+        return None
+
+    def _wants_bandwidth(self, request, is_flow: bool) -> bool:
+        if "iperf3" in request.probe_tools:
+            return True
+        return bool(
+            is_flow
+            and self.settings.flow_bandwidth_probes == "auto"
+            and request.slo.min_bandwidth_kbps is not None
+        )
+
+    def _bandwidth_target(self, request, is_flow: bool) -> str | None:
+        if request.bandwidth_destination_ip:
+            return request.bandwidth_destination_ip
+        if not is_flow:
+            return request.destination_ip  # the peer CPE overlay address
+        targets = self.settings.bandwidth_targets
+        target = targets.get(request.wan_link) or targets.get("default")
+        if target:
+            return target
+        # An underlay destination is normally an Internet host without an iperf3
+        # server: only use it when the Agent explicitly asked for iperf3.
+        return request.destination_ip if "iperf3" in request.probe_tools else None
+
+    async def _wan_source_ip(self, interface: str) -> tuple[str | None, str | None]:
+        """IPv4 address of a WAN interface, or (None, error).
+
+        Resolved for every window because DHCP can change it. Without it the probe
+        still runs unbound: on the management WAN that works, elsewhere it shows up
+        as loss together with this error.
+        """
+        try:
+            return await self.resolver.get_ipv4_address(interface), None
+        except Exception as exc:  # InterfaceResolutionError, missing ip binary, ...
+            return None, f"source address of {interface}: {exc}"
+
+    async def _measure_bandwidth(self, interface: str, target: str) -> tuple[float | None, bool, str | None]:
+        """Run (or reuse) an iperf3 test. Returns (kbps, shared, error)."""
+        async with self._bandwidth_lock:
+            cached = self._bandwidth_cache.get((interface, target))
+            if cached is not None and time.monotonic() - cached[0] <= self.settings.bandwidth_share_sec:
+                return cached[1], True, None
+            self._bandwidth_running_since = time.monotonic()
+            try:
+                source_ip = await self.resolver.get_ipv4_address(interface)
+                result = await run_iperf3(
+                    target,
+                    interface,
+                    source_ip,
+                    port=self.settings.iperf_port,
+                    duration_sec=self.settings.iperf_duration_sec,
+                    timeout_sec=self.settings.iperf_process_timeout_sec,
+                    bind_device=self.settings.iperf_bind_device,
+                    parallel_streams=self.settings.iperf_parallel_streams,
+                )
+            except Exception as exc:
+                return None, False, str(exc)
+            finally:
+                self._bandwidth_windows.append((self._bandwidth_running_since, time.monotonic()))
+                self._bandwidth_running_since = None
+            if result.available_bandwidth_kbps is not None:
+                self._bandwidth_cache[(interface, target)] = (time.monotonic(), result.available_bandwidth_kbps)
+            return result.available_bandwidth_kbps, False, result.error
 
     async def _write(self, key: str, request, sample: MetricSample, *, is_flow: bool) -> list[str]:
         if is_flow:
@@ -461,3 +569,36 @@ def _apply_stamp(sample: MetricSample, result) -> None:
     sample.active_probe_count = result.sent
     sample.received_probe_count = result.received
     sample.clock_synchronized = result.clock_synchronized
+
+
+def _apply_icmp(sample: MetricSample, result) -> None:
+    sample.latency_ms = result.latency_ms
+    sample.jitter_ms = result.jitter_ms
+    sample.loss_percent = result.loss_percent
+    sample.rtt_ms = result.rtt_ms
+    sample.rtt_min_ms = result.rtt_min_ms
+    sample.rtt_p95_ms = result.rtt_p95_ms
+    sample.rtt_max_ms = result.rtt_max_ms
+    sample.round_trip_loss_percent = result.loss_percent
+    sample.duplicate_count = result.duplicates
+    sample.active_probe_count = result.sent
+    sample.received_probe_count = result.received
+
+
+def _summary(sample: MetricSample) -> str:
+    """One readable log line per run (the full sample is logged at DEBUG)."""
+
+    def fmt(value, unit: str = "") -> str:
+        return "-" if value is None else f"{value:g}{unit}"
+
+    probes = (
+        f"{sample.received_probe_count}/{sample.active_probe_count}"
+        if sample.active_probe_count is not None
+        else "-"
+    )
+    return (
+        f"state={sample.measurement_state} source={sample.metric_source} "
+        f"latency={fmt(sample.latency_ms, 'ms')} jitter={fmt(sample.jitter_ms, 'ms')} "
+        f"loss={fmt(sample.loss_percent, '%')} bw={fmt(sample.available_bandwidth_kbps, 'kbps')} "
+        f"probes={probes}"
+    )
