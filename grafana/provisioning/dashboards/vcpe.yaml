@@ -1,0 +1,12 @@
+# Loads every dashboard JSON in /etc/grafana/dashboards at startup.
+apiVersion: 1
+
+providers:
+  - name: vcpe-sdwan
+    folder: vCPE SD-WAN
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards

@@ -263,11 +263,20 @@ services:
     depends_on:
       - influxdb
 
+    # Datasource (InfluxDB, Flux) and the "vCPE SD-WAN - Monitoring" dashboard are
+    # provisioned from ./grafana at startup; the token is the same INFLUX_TOKEN as .env.
+    environment:
+      - INFLUX_TOKEN=${INFLUX_TOKEN}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/vcpe-monitoring.json
+
     ports:
       - "3000:3000"
 
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
 
     networks:
       - mgmt

@@ -1,0 +1,19 @@
+# Provisioned at Grafana startup: InfluxDB 2.x (Flux) holding the Monitoring metrics.
+# The token comes from the grafana container environment (INFLUX_TOKEN in .env).
+apiVersion: 1
+
+datasources:
+  - name: InfluxDB-vcpe
+    uid: vcpe-influxdb
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    isDefault: true
+    editable: false
+    jsonData:
+      version: Flux
+      organization: thesis
+      defaultBucket: vcpe
+      timeInterval: 5s
+    secureJsonData:
+      token: ${INFLUX_TOKEN}

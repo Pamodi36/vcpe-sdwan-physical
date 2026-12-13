@@ -1,0 +1,937 @@
+{
+  "uid": "vcpe-monitoring",
+  "title": "vCPE SD-WAN — Monitoring",
+  "description": "Latency, jitter, loss and bandwidth measured by vcpe-monitoring (InfluxDB bucket vcpe).",
+  "tags": [
+    "vcpe",
+    "sd-wan",
+    "monitoring"
+  ],
+  "timezone": "browser",
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "schemaVersion": 39,
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "flow_id",
+        "label": "Flow",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "vcpe-influxdb"
+        },
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: \"vcpe\", tag: \"flow_id\", predicate: (r) => r._measurement == \"sdwan_flow_metrics\", start: -7d)",
+        "definition": "tag values flow_id in sdwan_flow_metrics",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "type": "query",
+        "name": "wan_link",
+        "label": "WAN",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "vcpe-influxdb"
+        },
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: \"vcpe\", tag: \"wan_link\", predicate: (r) => r._measurement == \"sdwan_flow_metrics\", start: -7d)",
+        "definition": "tag values wan_link in sdwan_flow_metrics",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "type": "query",
+        "name": "tunnel_id",
+        "label": "Tunnel",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "vcpe-influxdb"
+        },
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: \"vcpe\", tag: \"tunnel_id\", predicate: (r) => r._measurement == \"sdwan_tunnel_metrics\", start: -7d)",
+        "definition": "tag values tunnel_id in sdwan_tunnel_metrics",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "Underlay flows (per traffic class and WAN)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": [],
+      "id": 1
+    },
+    {
+      "type": "table",
+      "title": "Latest values (last 15 min) — what the Agent reads",
+      "description": "Newest value of the 4 fields the Agent uses. Empty cell = no sample in the last 15 minutes.",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: -15m)\n  |> filter(fn: (r) => r._measurement == \"sdwan_flow_metrics\" and contains(value: r.flow_id, set: ${flow_id:json}) and contains(value: r.wan_link, set: ${wan_link:json}))\n  |> filter(fn: (r) => r._field == \"latency_ms\" or r._field == \"jitter_ms\" or r._field == \"loss_percent\" or r._field == \"available_bandwidth_kbps\")\n  |> last()\n  |> keep(columns: [\"flow_id\", \"wan_link\", \"_field\", \"_value\"])\n  |> group()\n  |> pivot(rowKey: [\"flow_id\", \"wan_link\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "latency_ms"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "displayName",
+                "value": "Latency"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "jitter_ms"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "displayName",
+                "value": "Jitter"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "loss_percent"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "displayName",
+                "value": "Loss"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "available_bandwidth_kbps"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Kbits"
+              },
+              {
+                "id": "displayName",
+                "value": "Bandwidth"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "id": 2
+    },
+    {
+      "type": "timeseries",
+      "title": "Latency (RTT)",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_flow_metrics\" and contains(value: r.flow_id, set: ${flow_id:json}) and contains(value: r.wan_link, set: ${wan_link:json}) and r._field == \"latency_ms\")\n  |> map(fn: (r) => ({r with path: r.flow_id + \" · \" + r.wan_link}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 3
+    },
+    {
+      "type": "timeseries",
+      "title": "Jitter",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_flow_metrics\" and contains(value: r.flow_id, set: ${flow_id:json}) and contains(value: r.wan_link, set: ${wan_link:json}) and r._field == \"jitter_ms\")\n  |> map(fn: (r) => ({r with path: r.flow_id + \" · \" + r.wan_link}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 4
+    },
+    {
+      "type": "timeseries",
+      "title": "Packet loss",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_flow_metrics\" and contains(value: r.flow_id, set: ${flow_id:json}) and contains(value: r.wan_link, set: ${wan_link:json}) and r._field == \"loss_percent\")\n  |> map(fn: (r) => ({r with path: r.flow_id + \" · \" + r.wan_link}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          },
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 5
+    },
+    {
+      "type": "timeseries",
+      "title": "Available bandwidth (iperf3)",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_flow_metrics\" and contains(value: r.flow_id, set: ${flow_id:json}) and contains(value: r.wan_link, set: ${wan_link:json}) and r._field == \"available_bandwidth_kbps\")\n  |> map(fn: (r) => ({r with path: r.flow_id + \" · \" + r.wan_link}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Kbits",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 6
+    },
+    {
+      "type": "table",
+      "title": "Probing state and probe in use",
+      "description": "Adaptive rule engine state (STABLE, LOW_TRAFFIC, WARNING, VERIFY, CRITICAL) and probe (icmp, stamp, iperf3).",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: -15m)\n  |> filter(fn: (r) => r._measurement == \"sdwan_flow_metrics\" and contains(value: r.flow_id, set: ${flow_id:json}) and contains(value: r.wan_link, set: ${wan_link:json}))\n  |> filter(fn: (r) => r._field == \"measurement_state\" or r._field == \"metric_source\")\n  |> last()\n  |> keep(columns: [\"flow_id\", \"wan_link\", \"_field\", \"_value\"])\n  |> group()\n  |> pivot(rowKey: [\"flow_id\", \"wan_link\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "measurement_state"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Probing state"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "metric_source"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Probe"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "id": 7
+    },
+    {
+      "type": "row",
+      "title": "Overlay tunnels (WireGuard)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "panels": [],
+      "id": 8
+    },
+    {
+      "type": "table",
+      "title": "Latest values (last 15 min) — what the Agent reads",
+      "description": "Newest value of the 4 fields the Agent uses. Empty cell = no sample in the last 15 minutes.",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 31
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: -15m)\n  |> filter(fn: (r) => r._measurement == \"sdwan_tunnel_metrics\" and contains(value: r.tunnel_id, set: ${tunnel_id:json}))\n  |> filter(fn: (r) => r._field == \"latency_ms\" or r._field == \"jitter_ms\" or r._field == \"loss_percent\" or r._field == \"available_bandwidth_kbps\")\n  |> last()\n  |> keep(columns: [\"tunnel_id\", \"_field\", \"_value\"])\n  |> group()\n  |> pivot(rowKey: [\"tunnel_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "latency_ms"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "displayName",
+                "value": "Latency"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "jitter_ms"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "displayName",
+                "value": "Jitter"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "loss_percent"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "displayName",
+                "value": "Loss"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "available_bandwidth_kbps"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Kbits"
+              },
+              {
+                "id": "displayName",
+                "value": "Bandwidth"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "id": 9
+    },
+    {
+      "type": "timeseries",
+      "title": "Latency (RTT)",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 38
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_tunnel_metrics\" and contains(value: r.tunnel_id, set: ${tunnel_id:json}) and r._field == \"latency_ms\")\n  |> map(fn: (r) => ({r with path: r.tunnel_id}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "Jitter",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 38
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_tunnel_metrics\" and contains(value: r.tunnel_id, set: ${tunnel_id:json}) and r._field == \"jitter_ms\")\n  |> map(fn: (r) => ({r with path: r.tunnel_id}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 11
+    },
+    {
+      "type": "timeseries",
+      "title": "Packet loss",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 46
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_tunnel_metrics\" and contains(value: r.tunnel_id, set: ${tunnel_id:json}) and r._field == \"loss_percent\")\n  |> map(fn: (r) => ({r with path: r.tunnel_id}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          },
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 12
+    },
+    {
+      "type": "timeseries",
+      "title": "Available bandwidth (iperf3)",
+      "description": "",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 46
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sdwan_tunnel_metrics\" and contains(value: r.tunnel_id, set: ${tunnel_id:json}) and r._field == \"available_bandwidth_kbps\")\n  |> map(fn: (r) => ({r with path: r.tunnel_id}))\n  |> group(columns: [\"path\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"path\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Kbits",
+          "min": 0,
+          "displayName": "${__field.labels.path}",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 60000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 13
+    },
+    {
+      "type": "table",
+      "title": "Probing state and probe in use",
+      "description": "Adaptive rule engine state (STABLE, LOW_TRAFFIC, WARNING, VERIFY, CRITICAL) and probe (icmp, stamp, iperf3).",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "vcpe-influxdb"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "vcpe-influxdb"
+          },
+          "query": "from(bucket: \"vcpe\")\n  |> range(start: -15m)\n  |> filter(fn: (r) => r._measurement == \"sdwan_tunnel_metrics\" and contains(value: r.tunnel_id, set: ${tunnel_id:json}))\n  |> filter(fn: (r) => r._field == \"measurement_state\" or r._field == \"metric_source\")\n  |> last()\n  |> keep(columns: [\"tunnel_id\", \"_field\", \"_value\"])\n  |> group()\n  |> pivot(rowKey: [\"tunnel_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "measurement_state"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Probing state"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "metric_source"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Probe"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "id": 14
+    }
+  ],
+  "annotations": {
+    "list": []
+  }
+}
