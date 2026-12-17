@@ -2682,14 +2682,13 @@ class Agent:
             
                         tunnels = self._as_list(self.current_config_cache.get("overlay", {}).get("tunnel", []))
                         for tunnel in tunnels:
-                             if not isinstance(tunnel, dict):
-                                 continue                
-                             if not tunnel.get("name"):
-                                 continue
+                            if not isinstance(tunnel, dict):
+                                continue                
+                            if not tunnel.get("name"):
+                                continue
 
                             if not other_tunnel_policy_exists:
                                 self._stop_monitoring_for_object("tunnel", tunnel)          # Stop shared tunnel monitor only when no class still needs it
-
                             else:
                                 self._start_monitoring_for_object("tunnel", tunnel, steering_policy=new_policy or {"class": item["class_name"]})    
                             
