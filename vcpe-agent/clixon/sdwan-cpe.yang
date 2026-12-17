@@ -547,14 +547,20 @@
         }
 
         leaf max-latency-ms {
-          type uint32;
+          type decimal64 {
+            fraction-digits 3;
+            range "0 .. max";
+          }
           units "ms";
           description
             "Maximum acceptable latency";
         }
-
+        
         leaf max-jitter-ms {
-          type uint32;
+          type decimal64 {
+            fraction-digits 3;
+            range "0 .. max";
+          }
           units "ms";
           description
             "Maximum acceptable jitter";
