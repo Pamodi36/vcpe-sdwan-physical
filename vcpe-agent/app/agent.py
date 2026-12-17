@@ -1341,7 +1341,7 @@ class Agent:
             operations.append(self._operation("DELETE", f"/api/v1/tunnels/wireguard/{tunnel_id}"))
             return operations
     
-        tunnel_change_leafs = ["name", "local-port", "local-address", "mtu", "admin-enabled"]
+        tunnel_change_leafs = ["name", "local-port", "local-address", "mtu", "admin-enabled", "bind-wan-link"]
         
         if self._has_change(changed_leafs, *tunnel_change_leafs):
             local_port = parent_dict.get("local-port")
@@ -1358,6 +1358,7 @@ class Agent:
             self._add_if_not_none(tunnel_payload,"listen_port", int(local_port) if local_port else None)
         
             tunnel_payload["local_addresses"] = ([local_address] if local_address else [])
+            self._add_if_not_none(tunnel_payload, "wan_link", parent_dict.get("bind-wan-link"))
         
             self._add_if_not_none(tunnel_payload, "mtu", int(mtu) if mtu else None)
         
