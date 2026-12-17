@@ -8,7 +8,7 @@ import base64
 import xml.etree.ElementTree as ET                                                    # to parse XML transaction messages sent by Clixon callback plugin
 import threading
 import ipaddress
-
+    
 from http.server import BaseHTTPRequestHandler, HTTPServer                            # internal HTTP server for receiving Clixon callback messages
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives import serialization
@@ -1749,16 +1749,7 @@ class Agent:
                     if values:
                         strict_slo[leaf] = selector(values, key=float)  # Select strictest SLO threshold
             
-                self.monitoring_manager.start_overlay_tunnel_monitoring(
-                    tunnel=parent_dict,
-                    steering_policy=strict_slo                         # Send combined strictest SLO
-                )
-                    return
-            
-                logging.info(
-                    "Skipping tunnel monitoring for tunnel=%s because no steering policy uses it",
-                    tunnel_name
-                )
+                self.monitoring_manager.start_overlay_tunnel_monitoring( tunnel=parent_dict, steering_policy=strict_slo)       # Send combined strictest SLO
     
         except Exception as e:                                                            
             logging.exception(                                                          
@@ -2689,19 +2680,18 @@ class Agent:
                             )
                         )                                                                  # Check whether another traffic class still needs tunnel monitoring
             
-                        if not other_tunnel_policy_exists:
-                            tunnels = self._as_list(self.current_config_cache.get("overlay", {}).get("tunnel", []))
-                            for tunnel in tunnels:
-                                if not isinstance(tunnel, dict):
-                                    continue                
-                                if not tunnel.get("name"):
-                                    continue
+                        tunnels = self._as_list(self.current_config_cache.get("overlay", {}).get("tunnel", []))
+                        for tunnel in tunnels:
+                             if not isinstance(tunnel, dict):
+                                 continue                
+                             if not tunnel.get("name"):
+                                 continue
 
-                                if not other_tunnel_policy_exists:
-                                    self._stop_monitoring_for_object("tunnel", tunnel)          # Stop shared tunnel monitor only when no class still needs it
+                            if not other_tunnel_policy_exists:
+                                self._stop_monitoring_for_object("tunnel", tunnel)          # Stop shared tunnel monitor only when no class still needs it
 
-                                else:
-                                    self._start_monitoring_for_object("tunnel", tunnel, steering_policy=new_policy or {"class": item["class_name"]})    
+                            else:
+                                self._start_monitoring_for_object("tunnel", tunnel, steering_policy=new_policy or {"class": item["class_name"]})    
                             
                 elif item["object_type"] == "tunnel":                                       # tunnel deleted
                     self._stop_monitoring_for_object("tunnel", item["parent_dict"])
