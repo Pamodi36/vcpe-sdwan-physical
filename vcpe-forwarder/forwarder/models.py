@@ -88,6 +88,9 @@ class WireGuardTunnel(ForwarderModel):
     local_addresses: list[str]
     mtu: int | None = None
     description: str | None = None
+    # Logical WAN (YANG bind-wan-link, e.g. "UPL1") that must carry this tunnel's
+    # encrypted UDP packets. Optional: tunnels without it keep the kernel default.
+    wan_link: str | None = None
 
 
 class WireGuardPeer(ForwarderModel):

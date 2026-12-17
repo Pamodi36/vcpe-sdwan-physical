@@ -82,6 +82,17 @@ class Renderer:
     RETURN_TABLE_BASE = 30000
     RETURN_RULE_PRIORITY_BASE = 500
 
+    # WAN pinning of the encrypted (outer) WireGuard packets. WireGuard sockets
+    # are unbound, so without a mark the kernel picks the egress NIC from the
+    # main table only (e.g. the management NIC sharing the UPL1 subnet). Each
+    # tunnel with a wan_link gets a fixed mark derived from its unique listen
+    # port, a rule sending that mark to the per-WAN table created by
+    # forwarder-udhcpc-script, and an unreachable rule behind it so the tunnel
+    # fails together with its WAN instead of leaking onto another interface.
+    TUNNEL_PIN_MARK_FLAG = 0x40000000
+    TUNNEL_PIN_PRIORITY = 400
+    TUNNEL_PIN_FALLBACK_PRIORITY = 401
+
     def __init__(self, root: Path) -> None:
         self.root = root
         self.secrets = SecretResolver(root)
@@ -340,6 +351,56 @@ class Renderer:
             for peer_id, peer in old_peers.items():
                 if peer_id not in current.peers.get(tunnel_id, {}):
                     commands.append(f"wg set {tunnel_id} peer {peer.public_key} remove || true")
+
+            commands.extend(self._tunnel_pin_commands(tunnel_id, tunnel, previous.tunnels.get(tunnel_id), current))
+
+        # Tunnels deleted in this transaction: drop their pinning rules too.
+        for tunnel_id in sorted(set(previous.tunnels) - set(current.tunnels)):
+            commands.extend(self._tunnel_unpin_commands(previous.tunnels[tunnel_id].listen_port))
+        return commands
+
+    # ------------------------------------------------------------------ WAN pinning
+
+    def _tunnel_pin_mark(self, listen_port: int) -> int:
+        return self.TUNNEL_PIN_MARK_FLAG | int(listen_port)
+
+    @staticmethod
+    def _wan_table_expression(dev: str) -> str:
+        """Same table id as forwarder-udhcpc-script: 20000 + (POSIX cksum of the NIC name % 10000)."""
+        return f"$((20000 + $(printf '%s' {shlex.quote(dev)} | cksum | awk '{{print $1}}') % 10000))"
+
+    def _tunnel_unpin_commands(self, listen_port: int) -> list[str]:
+        mark = f"0x{self._tunnel_pin_mark(listen_port):x}/0xffffffff"
+        return [
+            f"while ip rule del fwmark {mark} priority {self.TUNNEL_PIN_PRIORITY} 2>/dev/null; do :; done",
+            f"while ip rule del fwmark {mark} priority {self.TUNNEL_PIN_FALLBACK_PRIORITY} 2>/dev/null; do :; done",
+        ]
+
+    def _tunnel_pin_commands(self, tunnel_id: str, tunnel, previous_tunnel, current: ForwarderState) -> list[str]:
+        """Pin the outer WireGuard UDP packets of one tunnel to its WAN (idempotent)."""
+        commands: list[str] = []
+        # Remove the rules of the previous revision (also covers a changed listen port).
+        if previous_tunnel is not None and previous_tunnel.listen_port != tunnel.listen_port:
+            commands.extend(self._tunnel_unpin_commands(previous_tunnel.listen_port))
+        commands.extend(self._tunnel_unpin_commands(tunnel.listen_port))
+
+        dev = self._resolve_wan_interface(tunnel.wan_link, current) if tunnel.wan_link else None
+        if dev is None:
+            # No (resolvable) WAN binding: behave as before, unmarked socket.
+            if tunnel.wan_link:
+                commands.append(f"echo 'warning: {tunnel_id} wan_link {tunnel.wan_link} not resolvable; tunnel not pinned' >&2")
+            commands.append(f"wg set {tunnel_id} fwmark 0")
+            return commands
+
+        mark = self._tunnel_pin_mark(tunnel.listen_port)
+        selector = f"fwmark 0x{mark:x}/0xffffffff"
+        commands.extend(
+            [
+                f"ip rule add {selector} lookup {self._wan_table_expression(dev)} priority {self.TUNNEL_PIN_PRIORITY}",
+                f"ip rule add {selector} unreachable priority {self.TUNNEL_PIN_FALLBACK_PRIORITY}",
+                f"wg set {tunnel_id} fwmark 0x{mark:x}",
+            ]
+        )
         return commands
 
     def _local_lan_route_commands(self, state: ForwarderState, route_table: int) -> list[str]:
