@@ -1715,35 +1715,44 @@ class Agent:
                 logging.info("Skipping monitoring for class=%s because no steering policy exists", class_name) # no matching policy found
     
             elif object_type == "tunnel":
-                tunnel_name = parent_dict.get("name")
             
-                if not tunnel_name:
-                    logging.warning("Cannot start tunnel monitoring: tunnel has no name")
+                if not parent_dict.get("admin-enabled", True):
                     return
             
-                current_config = self.current_config_cache
+                if not parent_dict.get("resolved-peer"):
+                    return
             
-                policies = (
-                    [steering_policy]
-                    if steering_policy
-                    else current_config.get("policy", {}).get("steering", [])
+                policies = self._as_list(self.current_config_cache.get("policy", {}).get("steering", []))
+            
+                if steering_policy:
+                    policies = [
+                        p for p in policies
+                        if p.get("class") != steering_policy.get("class")
+                    ] + [steering_policy]                              # Replace old policy with the newly configured policy
+            
+                policies = [p for p in policies if p.get("link-type") == "tunnel"]
+            
+                if not policies:
+                    return
+            
+                strict_slo = {}
+            
+                for leaf, selector in {
+                    "max-latency-ms": min,
+                    "max-jitter-ms": min,
+                    "max-loss-percent": min,
+                    "min-bandwidth-kbps": max
+                }.items():
+            
+                    values = [p[leaf] for p in policies if p.get(leaf) is not None]
+            
+                    if values:
+                        strict_slo[leaf] = selector(values, key=float)  # Select strictest SLO threshold
+            
+                self.monitoring_manager.start_overlay_tunnel_monitoring(
+                    tunnel=parent_dict,
+                    steering_policy=strict_slo                         # Send combined strictest SLO
                 )
-            
-                for policy in self._as_list(policies):
-            
-                    if policy.get("link-type") != "tunnel":
-                        continue
-            
-                    if not parent_dict.get("admin-enabled", True):
-                        return
-            
-                    if not parent_dict.get("resolved-peer"):
-                        return
-            
-                    payload = self.monitoring_manager.start_overlay_tunnel_monitoring(
-                        tunnel=parent_dict,
-                        steering_policy=policy
-                    )
                     return
             
                 logging.info(
@@ -2681,18 +2690,18 @@ class Agent:
                         )                                                                  # Check whether another traffic class still needs tunnel monitoring
             
                         if not other_tunnel_policy_exists:
-                            tunnels = self._as_list(
-                                self.current_config_cache
-                                .get("overlay", {})
-                                .get("tunnel", [])
-                            )
+                            tunnels = self._as_list(self.current_config_cache.get("overlay", {}).get("tunnel", []))
                             for tunnel in tunnels:
                                 if not isinstance(tunnel, dict):
                                     continue                
                                 if not tunnel.get("name"):
                                     continue
-                
-                                self._stop_monitoring_for_object("tunnel", tunnel)          # Stop shared tunnel monitor only when no class still needs it
+
+                                if not other_tunnel_policy_exists:
+                                    self._stop_monitoring_for_object("tunnel", tunnel)          # Stop shared tunnel monitor only when no class still needs it
+
+                                else:
+                                    self._start_monitoring_for_object("tunnel", tunnel, steering_policy=new_policy or {"class": item["class_name"]})    
                             
                 elif item["object_type"] == "tunnel":                                       # tunnel deleted
                     self._stop_monitoring_for_object("tunnel", item["parent_dict"])
