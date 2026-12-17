@@ -1710,13 +1710,6 @@ class Agent:
                             flow_id=flow_id,
                             wan_link_name=wan_name
                         )
-                    
-                        logging.info(
-                            "Started underlay monitoring for class=%s wan_link=%s payload=%s",
-                            class_name,
-                            wan_name,
-                            payload
-                        )
                     return                                                                
     
                 logging.info("Skipping monitoring for class=%s because no steering policy exists", class_name) # no matching policy found
@@ -1751,13 +1744,6 @@ class Agent:
                         tunnel=parent_dict,
                         steering_policy=policy
                     )
-            
-                    logging.info(
-                        "Started overlay monitoring for tunnel=%s payload=%s",
-                        tunnel_name,
-                        payload
-                    )
-            
                     return
             
                 logging.info(
