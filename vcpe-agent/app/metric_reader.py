@@ -301,11 +301,10 @@ class MetricReader:
             if history_sufficient
             else None)
 
-        use_mtbf_method = (                                                               # MTBF method is used only with enough completed UP and DOWN periods
+        use_mtbf_method = (                                                              # MTBF method is used only with enough completed UP and DOWN periods
             mtbf is not None and mtbf > 0
             and len(up_durations) >= self.min_complete_periods
             and len(down_durations) >= self.min_complete_periods)
-    
         # =====================================================================================
         # Select availability calculation method
         # =====================================================================================
