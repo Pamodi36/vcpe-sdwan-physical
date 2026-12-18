@@ -2927,14 +2927,26 @@ class Agent:
     # ===========================================================================================================
     # Dependability helper
     # ===========================================================================================================
-    def _candidate_dependability(self, candidate):
+    def _uses_observed_dependability(self, candidates):
+        # True when any candidate with usable history fell back to the observed method,
+        # so all candidates are then ranked by observed values (never MTBF-based vs observed)
+        return any(
+            candidate.get("dependability", {}).get("history-sufficient", False)
+            and candidate.get("dependability", {}).get("availability-method") != "mttf-mttr"
+            for candidate in candidates)
+        
+    def _candidate_dependability(self, candidate, use_observed=False):
         dependability = candidate.get("dependability", {})
     
         if not dependability.get("history-sufficient", False):
             return (-1.0, float("-inf"))                    # No usable historical data
-    
-        availability = dependability.get("availability-percent")
-        failure_frequency = dependability.get("failure-frequency")
+
+        if use_observed:
+            availability = dependability.get("observed-availability-percent")
+            failure_frequency = dependability.get("observed-failure-frequency")
+        else:
+            availability = dependability.get("availability-percent")
+            failure_frequency = dependability.get("failure-frequency")
     
         if availability is None:
             return (-1.0, float("-inf"))                    # Availability unavailable
@@ -3008,13 +3020,13 @@ class Agent:
                 # Case 1: At least one fully compliant candidate exists
                 # -------------------------------------------------------------------------
                 if compliant:
+                    use_observed = self._uses_observed_dependability(compliant)
                     ranked = sorted(
-                        compliant,               
+                        compliant, 
                         key=lambda candidate: (
-                            *self._candidate_dependability(candidate),          # 1. Highest availability
-                                                                                # 2. Lowest failure frequency
-                    
-                            candidate["slo"]["current-multi-slo-quality"]       # 3. Highest current SLO quality
+                            *self._candidate_dependability(candidate, use_observed),    # 1. Highest availability
+                                                                                        # 2. Lowest failure frequency
+                            candidate["slo"]["current-multi-slo-quality"]               # 3. Highest current SLO quality
                         ),            
                         reverse=True
                     )
@@ -3046,14 +3058,14 @@ class Agent:
     
                         best_group = [candidate for candidate in degraded
                             if candidate["slo"]["satisfied-count"] == max_satisfied]                                  # Keeps candidates tied on best SLO count
-    
-                        ranked = sorted(
-                            best_group,                        
+
+                        use_observed = self._uses_observed_dependability(best_group)
+                        ranked = sorted( best_group,                        
                             key=lambda candidate: (
-                                *self._candidate_dependability(candidate),          # 1. Highest availability
-                                                                                    # 2. Lowest failure frequency                      
-                                -candidate["slo"]["average-normalized-violation"],   # 3. Lowest SLO violation
-                                candidate["slo"]["current-multi-slo-quality"]       # 4. Highest current SLO quality
+                                *self._candidate_dependability(candidate, use_observed),               # 1. Highest availability
+                                                                                                       # 2. Lowest failure frequency                      
+                                -candidate["slo"]["average-normalized-violation"],                     # 3. Lowest SLO violation
+                                candidate["slo"]["current-multi-slo-quality"]                          # 4. Highest current SLO quality
                             ),                  
                             reverse=True
                         )
