@@ -366,7 +366,7 @@ class MetricReader:
             "failure-count": failure_count,
             "observation-seconds": observation_seconds,
             "complete-up-periods": len(up_durations),
-            "complete-down-periods": len(down_durations)
+            "complete-down-periods": len(down_durations),
             "history-sufficient": history_sufficient }
   
     # =====================================================================================
