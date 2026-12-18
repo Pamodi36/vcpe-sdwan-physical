@@ -15,6 +15,7 @@ class MetricReader:
         self.client = InfluxDBClient(url=self.influx_url, token=self.influx_token, org=self.influx_org)      # create InfluxDB client
                                                                   
         self.query_api = self.client.query_api()                                               # object used to run Flux queries
+        self.min_complete_periods = 3                                                          # Minimum completed UP and DOWN periods before the MTTF/MTTR (MTBF) method is used
 
     # =====================================================================================
     # Return empty/stale metric when there is no valid metric
@@ -295,11 +296,20 @@ class MetricReader:
         observed_availability = (total_up_time / observation_seconds
             if history_sufficient
             else None)
+
+        observed_failure_frequency = (failure_count / observation_seconds                # Observed failure frequency (always use for consistent failover ranking)
+            if history_sufficient
+            else None)
+
+        use_mtbf_method = (                                                               # MTBF method is used only with enough completed UP and DOWN periods
+            mtbf is not None and mtbf > 0
+            and len(up_durations) >= self.min_complete_periods
+            and len(down_durations) >= self.min_complete_periods)
     
         # =====================================================================================
         # Select availability calculation method
         # =====================================================================================
-        if mtbf is not None and mtbf > 0:
+        if use_mtbf_method:
             availability = mttf / mtbf                   # Preferred MTTF/MTTR calculation
             availability_method = "mttf-mttr"
     
@@ -314,12 +324,12 @@ class MetricReader:
         # =====================================================================================
         # Select failure frequency calculation method
         # =====================================================================================
-        if mtbf is not None and mtbf > 0:
-            failure_frequency = 1.0 / mtbf               # Preferred MTBF-based frequency
+        if use_mtbf_method:
+            failure_frequency = 1.0 / mtbf                                                        # Preferred MTBF-based frequency
             frequency_method = "mtbf"
     
         elif history_sufficient:
-            failure_frequency = ( failure_count / observation_seconds)                                            # Fallback observed frequency
+            failure_frequency = observed_failure_frequency                                            # Fallback observed frequency
     
             frequency_method = "observed"
     
@@ -351,9 +361,12 @@ class MetricReader:
     
             "failure-frequency": failure_frequency,
             "failure-frequency-method": frequency_method,
+            "observed-failure-frequency": observed_failure_frequency,
     
             "failure-count": failure_count,
             "observation-seconds": observation_seconds,
+            "complete-up-periods": len(up_durations),
+            "complete-down-periods": len(down_durations)
             "history-sufficient": history_sufficient }
   
     # =====================================================================================
