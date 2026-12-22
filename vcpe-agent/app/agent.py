@@ -43,6 +43,7 @@ class Agent:
         
         self.generated_tunnel_keys = {}                                               # stores generated WireGuard keys during the current agent runtime
         self.wan_nat_types = {}                                                       # latest discovered NAT type for each WAN link
+        self.wan_public_ips = {}                                                      # latest discovered public IPv4 for each WAN link
         self.wan_last_ipv4 = {}                                                       # last observed WAN IPv4, used to detect DHCP/ static IP changes
         self.flow_id_fwmarks = {}                                                     # stores generated fwmark to use for monitoring flow id
         self.forwarder_base_url = "http://host.docker.internal:9090"                  # fixed forwarder API URL used by the agent
@@ -527,6 +528,7 @@ class Agent:
     def detect_nat_type(self, wan_name, interface_name, role):
         if role == "ipvpn":                                                       # NAT discovery is not needed for IP-VPN links
             self.wan_nat_types.pop(wan_name, None)                                # remove any old NAT result
+            self.wan_public_ips.pop(wan_name, None)
             return None
     
         if not wan_name or not interface_name:                                    # both identifiers are required
@@ -568,8 +570,9 @@ class Agent:
             )                                                                     # polling endpoint
     
             nat_type = None                                                       # NAT result not available yet
+            public_ip = None                                                      # public IPv4 not available yet
     
-            for _ in range(5):
+            for _ in range(15):
                 result = requests.get(
                     result_url,
                     headers={"Accept": "application/json"},
@@ -581,7 +584,9 @@ class Agent:
                 status = data.get("status")                                       # running / completed / failed
     
                 if status == "completed":
-                    nat_type = data.get("results", {}).get("nat_type")            # get final NAT type
+                    results = data.get("results") or {}
+                    nat_type = results.get("nat_type")                            # get final NAT type
+                    public_ip = results.get("public_ip")                          # get observed public IPv4
                     break
     
                 if status == "failed":
@@ -592,12 +597,11 @@ class Agent:
     
             if nat_type:
                 self.wan_nat_types[wan_name] = nat_type                           # update current runtime NAT state
-    
-                logging.info(
-                    "Updated NAT type=%s for WAN link=%s",
-                    nat_type,
-                    wan_name
-                )
+                if public_ip:
+                    self.wan_public_ips[wan_name] = public_ip
+                else:
+                    self.wan_public_ips.pop(wan_name, None)
+                logging.info("Updated NAT type=%s public_ip=%s for WAN link=%s", nat_type, public_ip, wan_name)
     
             return nat_type
     
@@ -633,6 +637,7 @@ class Agent:
     
             if role == "ipvpn":
                 self.wan_nat_types.pop(wan_name, None)                            # NAT discovery is not required for IP-VPN WAN
+                self.wan_public_ips.pop(wan_name, None)
                 continue
     
             for _ in range(15):
@@ -687,9 +692,10 @@ class Agent:
                 continue                                                          # nothing changed
     
             self.wan_last_ipv4[wan_name] = current_ipv4                           # remember latest state
+            self.wan_nat_types.pop(wan_name, None)                                # old NAT result is no longer valid
+            self.wan_public_ips.pop(wan_name, None)
     
             if current_ipv4 is None:
-                self.wan_nat_types.pop(wan_name, None)                            # old NAT result is no longer valid
                 continue                                                          # wait until WAN receives an address again
     
             logging.info(
@@ -792,6 +798,7 @@ class Agent:
             ipv4_address = interface_state.get("ipv4-address")                             # current DHCP/static IPv4
             oper_status = interface_state.get("oper-status")                               # current interface operational state
             nat_type = self.wan_nat_types.get(wan_name)                                    # most recently discovered NAT type
+            public_ip = self.wan_public_ips.get(wan_name)                                  # most recently discovered public IPv4
     
             xml_parts.append("<wan-link-state>")                                           # create WAN operational-state list entry
             xml_parts.append(
@@ -812,6 +819,9 @@ class Agent:
                 xml_parts.append(
                     f"<nat-type>{escape(nat_type)}</nat-type>"
                 )                                                                          # expose latest runtime NAT discovery result
+
+            if public_ip:
+                xml_parts.append(f"<public-ip>{escape(public_ip)}</public-ip>")
     
             xml_parts.append("</wan-link-state>")                                          # close WAN operational-state entry
 
@@ -1886,6 +1896,7 @@ class Agent:
                 # Runtime caches must be rebuilt from the new live dataplane.
                 self.wan_last_ipv4.clear()
                 self.wan_nat_types.clear()
+                self.wan_public_ips.clear()
                 self.flow_id_fwmarks.clear()
     
                 # =================================================================
