@@ -755,7 +755,13 @@
           }
           description
               "Detected NAT type of this WAN link.";
-          }        
+          }
+
+        leaf public-ip {
+          type inet:ipv4-address;
+          description
+            "Public IPv4 address observed via STUN NAT discovery.";
+        }
       }
 
       list flow-state {
